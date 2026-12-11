@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Réveil FluidSynth
+Comment=Alarmes dont les sonneries sont jouées par FluidSynth
+Exec=synth-alarm
+Icon=synth-alarm
+Terminal=false
+Categories=Utility;Clock;Audio;
+StartupWMClass=synth-alarm

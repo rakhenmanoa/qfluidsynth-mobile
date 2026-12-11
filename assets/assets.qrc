@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<RCC>
+  <qresource prefix="/synth-alarm">
+    <file alias="alarm.svg">alarm.svg</file>
+  </qresource>
+</RCC>
