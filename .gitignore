@@ -1,1 +1,5 @@
 /target
+packaging/pkg/
+packaging/src/
+packaging/qfluidsynth-mobile/
+*.pkg.tar.*

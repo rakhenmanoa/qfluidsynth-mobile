@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=qfluidsynth-mobile
+Comment=Synthétiseur MIDI et réveil FluidSynth
+Exec=qfluidsynth-mobile
+Icon=qfluidsynth-mobile
+Terminal=false
+Categories=Audio;Music;
+StartupWMClass=qfluidsynth-mobile

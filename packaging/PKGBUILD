@@ -1,0 +1,39 @@
+# Maintainer: rakhenmanoa
+pkgname=qfluidsynth-mobile
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Synthétiseur MIDI et réveil FluidSynth (Rust + Qt 6 QML)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/rakhenmanoa/qfluidsynth-mobile"
+license=('custom')
+depends=('gcc-libs' 'glibc' 'qt6-base' 'qt6-declarative' 'fluidsynth' 'alsa-lib')
+makedepends=('cargo' 'rust' 'clang' 'pkgconf')
+optdepends=('qt6-wayland: session Wayland native')
+conflicts=('qfluidsynth-mobile-git')
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$srcdir/$pkgname"
+  cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+  cd "$srcdir/$pkgname"
+  unset CFLAGS CXXFLAGS LDFLAGS
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked --offline
+}
+
+check() {
+  cd "$srcdir/$pkgname"
+  unset CFLAGS CXXFLAGS LDFLAGS
+  CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked --offline
+}
+
+package() {
+  cd "$srcdir/$pkgname"
+
+  install -Dm755 "$srcdir/target/release/qfluidsynth-mobile" "$pkgdir/usr/bin/qfluidsynth-mobile"
+  install -Dm644 assets/qfluidsynth-mobile.desktop "$pkgdir/usr/share/applications/qfluidsynth-mobile.desktop"
+  install -Dm644 assets/alarm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/qfluidsynth-mobile.svg"
+}
