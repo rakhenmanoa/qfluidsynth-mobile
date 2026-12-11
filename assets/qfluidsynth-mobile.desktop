@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=qfluidsynth-mobile
-Comment=Synthétiseur MIDI et réveil FluidSynth
+Comment=Contrôleur de clavier MIDI USB : FluidSynth synthétise les notes du clavier
 Exec=qfluidsynth-mobile
 Icon=qfluidsynth-mobile
 Terminal=false

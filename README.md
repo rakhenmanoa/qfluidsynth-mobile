@@ -1,26 +1,32 @@
-# synth-alarm — Réveil FluidSynth
+# qfluidsynth-mobile — Contrôleur de clavier MIDI sous Linux
 
-Application d'alarme à interface mobile portrait, en **Rust** + **Qt 6 QML**
-(`cxx-qt`) + **CPAL**, dont les sonneries sont des motifs MIDI synthétisés par
-**FluidSynth** à partir d'un SoundFont (`.sf2` / `.sf3`).
+Application **Rust** + **Qt 6 QML** (`cxx-qt`) + **CPAL** qui fait de
+l'ordinateur le synthétiseur d'un clavier MIDI USB sous Linux : les notes du
+clavier sont reçues via ALSA sequencer et synthétisées en temps réel par
+**FluidSynth** à partir d'un SoundFont (`.sf2` / `.sf3`), puis jouées sur la
+sortie audio choisie.
 
 ## Fonctionnalités
 
-- Alarmes multiples : heure, nom, activation, et répétition par jour de la
-  semaine (ou alarme unique, désactivée automatiquement après avoir sonné).
-- Sonnerie générée par FluidSynth : motif de 16 notes joué en boucle, avec un
-  instrument General MIDI choisi parmi une liste (vibraphone, xylophone,
-  cloches, piano, leads, etc.).
-- SoundFont configurable dans l'application (sélecteur de fichier, validation
-  immédiate du fichier) avec le `FluidR3_GM.sf2` du système par défaut.
-- Volume de sonnerie, délai de snooze réglables, essai de la sonnerie sur
-  4 secondes.
-- Écran de sonnerie plein écran avec animation, **Snooze** et **Arrêter**.
-- Alarmes et réglages persistés en JSON dans
-  `$XDG_CONFIG_HOME/synth-alarm/config.json` (ou
-  `~/.config/synth-alarm/config.json`).
-- Le rendu audio est fait dans un flux **CPAL** : le synthétiseur vit dans le
-  callback, piloté par une file lock-free, sans verrou ni allocation par note.
+- **Entrée MIDI** : sélection du périphérique d'entrée ALSA (clavier USB…),
+  notes on/off avec vélocité, changements de programme et all-notes-off
+  transmis à FluidSynth.
+- **Local control on/off** : envoi du CC 122 au clavier. Désactivé, le son
+  direct du clavier est coupé et seul l'ordinateur sonne ; activé, le clavier
+  garde son son interne.
+- **SoundFonts** : chargement de plusieurs fichiers `.sf2` / `.sf3` (sélecteur
+  de fichiers ou chemin), validation immédiate, choix du SoundFont actif et
+  retrait de la liste.
+- **Sortie audio** : choix du périphérique de sortie CPAL (par défaut : sortie
+  système PipeWire / PulseAudio / ALSA).
+- **Gain** réglable (0–200 %) appliqué directement au synthétiseur.
+- **Instrument** General MIDI par défaut (programme du canal 0), avec aperçu
+  sonore de 4 secondes pour tester l'instrument et le SoundFont.
+- Réglages persistés en JSON dans
+  `$XDG_CONFIG_HOME/qfluidsynth-mobile/config.json` (ou
+  `~/.config/qfluidsynth-mobile/config.json`).
+- Le rendu audio vit dans le callback CPAL, piloté par une file lock-free,
+  sans verrou ni allocation par note.
 
 ## Prérequis
 
@@ -29,6 +35,7 @@ Application d'alarme à interface mobile portrait, en **Rust** + **Qt 6 QML**
 - `libfluidsynth` (`fluidsynth` sous Arch) et `pkg-config`
 - Un SoundFont : `fluidsynth` fournit `/usr/share/soundfonts/FluidR3_GM.sf2`
 - Un serveur audio (PipeWire, PulseAudio ou ALSA)
+- Un clavier MIDI USB (ou tout autre périphérique MIDI ALSA) pour jouer
 
 ## Compilation & lancement
 
@@ -40,14 +47,40 @@ cargo run --release
 L'application s'ouvre dans une fenêtre portrait de 420 × 880, adaptée aux
 écrans de téléphone (Phosh, Plasma Mobile, Wayland mobile) comme au bureau.
 
+### Paquet Arch Linux (.pkg.tar.xz)
+
+```bash
+cd packaging
+rm -rf src pkg qfluidsynth-mobile
+PKGEXT='.pkg.tar.xz' makepkg -si
+```
+
+ou, pour seulement produire le fichier :
+
+```bash
+cd packaging
+PKGEXT='.pkg.tar.xz' makepkg -sf
+sudo pacman -U qfluidsynth-mobile-0.1.0-1-x86_64.pkg.tar.xz
+```
+
+Le `PKGBUILD` désactive `CFLAGS`/`CXXFLAGS`/`LDFLAGS` de `makepkg.conf`
+(`unset`) : leurs flags LTO/GCC entrent en conflit avec le lien cxx-qt
+(symboles Qt indéfinis). Sans cela, la compilation directe `cargo build`
+fonctionne, mais pas celle lancée par `makepkg`.
+
 ## Utilisation
 
-1. Onglet **Alarmes** → bouton **+** : choisissez l'heure avec les molettes,
-   les jours (aucun jour = alarme unique), un nom et un instrument.
-2. Onglet **Réglages** : sélectionnez le SoundFont, l'instrument par défaut, le
-   volume et le délai de snooze. **Tester la sonnerie** joue le motif 4 s.
-3. Quand une alarme se déclenche, **Snooze** reprogramme la sonnerie et
-   **Arrêter** la coupe.
+1. **Clavier MIDI (USB)** : branchez le clavier, cliquez sur
+   **Rafraîchir les périphériques**, puis choisissez l'entrée dans la liste.
+   La connexion est relancée automatiquement au démarrage si elle était
+   enregistrée. **Local control** désactivé coupe le son direct du clavier :
+   les touches ne font sonner que l'ordinateur.
+2. **Sortie audio** : choisissez le périphérique de sortie et réglez le
+   **Gain**.
+3. **SoundFonts** : **Ajouter un SoundFont…**, choisissez le SoundFont actif
+   dans la liste (un SoundFont retiré ne peut pas être le dernier restant).
+4. **Instrument** : programme General MIDI par défaut ; **Tester
+   l'instrument** joue un court motif pour vérifier le rendu.
 
 ## Tests
 
@@ -55,14 +88,30 @@ L'application s'ouvre dans une fenêtre portrait de 420 × 880, adaptée aux
 cargo test
 ```
 
-Les tests couvrent la sérialisation, les règles de répétition/snooze, l'heure
-locale et un rendu réel de note avec le SoundFont du système (vérifie que
-FluidSynth produit du signal, sans ouvrir de sortie audio).
+Les tests couvrent la sérialisation des réglages et la migration depuis
+l'ancienne configuration (voir ci-dessous).
+
+## Migration
+
+qfluidsynth-mobile succède à l'application de réveil `synth-alarm` du même
+code. La fonctionnalité d'alarme a été retirée ; l'application ne sert plus
+qu'au contrôle de clavier MIDI.
+
+La configuration est maintenant lue dans
+`~/.config/qfluidsynth-mobile/config.json`. Si ce fichier n'existe pas encore
+mais qu'un ancien `~/.config/synth-alarm/config.json` existe, il est lu en
+migration : les réglages MIDI (SoundFont, entrée, sortie, gain, local
+control, programme) sont conservés, les anciens champs d'alarme sont
+ignorés. La prochaine sauvegarde écrit le nouveau fichier.
 
 ## Limites connues
 
-- L'application doit être ouverte pour qu'une alarme sonne : aucune
-  intégration avec le réveil système, les notifications ou la veille profonde
-  d'Android/iOS. C'est une application Qt pour Linux (bureau et mobile Linux).
-- FluidSynth ouvre le SoundFont au démarrage du moteur audio ; un fichier
-  remplacé à chaud nécessite de le re-sélectionner.
+- Le routage MIDI temps réel dépend des entrées ALSA sequencer visibles sur
+  la machine ; un clavier branché après le choix peut nécessiter un
+  **Rafraîchir les périphériques**.
+- Tous les claviers ne respectent pas le Local Control (CC 122) : sur
+  certains modèles, la coupure du son direct se fait uniquement depuis le
+  panneau du clavier.
+- FluidSynth charge les SoundFonts au démarrage du moteur audio ; changer de
+  SoundFont reconstruit le moteur (léger décrochage audio).
+- Application Qt pour Linux (bureau et mobile Linux) uniquement.

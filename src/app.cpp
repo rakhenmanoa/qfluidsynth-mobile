@@ -41,14 +41,14 @@ void qtMessageHandler(QtMsgType type, const QMessageLogContext &context,
 
 extern "C" {
 
-void synth_alarm_app_create(const char *applicationName)
+void qfluidsynth_mobile_app_create(const char *applicationName)
 {
     if (appInstance != nullptr) {
         return;
     }
 
     static int argc = 1;
-    static char name[] = "synth-alarm";
+    static char name[] = "qfluidsynth-mobile";
     static char *argv[] = {name, nullptr};
 
     qInstallMessageHandler(qtMessageHandler);
@@ -57,15 +57,15 @@ void synth_alarm_app_create(const char *applicationName)
 
     const QString nameFromRust = applicationName != nullptr
         ? QString::fromUtf8(applicationName)
-        : QStringLiteral("synth-alarm");
+        : QStringLiteral("qfluidsynth-mobile");
 
     appInstance->setApplicationName(nameFromRust);
     appInstance->setApplicationDisplayName(
-        QStringLiteral("Réveil FluidSynth"));
+        QStringLiteral("qfluidsynth-mobile"));
     appInstance->setDesktopFileName(nameFromRust);
 }
 
-int synth_alarm_app_exec()
+int qfluidsynth_mobile_app_exec()
 {
     if (appInstance == nullptr) {
         return 1;

@@ -2,7 +2,7 @@
 pkgname=qfluidsynth-mobile
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Synthétiseur MIDI et réveil FluidSynth (Rust + Qt 6 QML)"
+pkgdesc="Contrôleur de clavier MIDI USB sous Linux (Rust + Qt 6 QML, FluidSynth)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/rakhenmanoa/qfluidsynth-mobile"
 license=('custom')
@@ -35,5 +35,5 @@ package() {
 
   install -Dm755 "$srcdir/target/release/qfluidsynth-mobile" "$pkgdir/usr/bin/qfluidsynth-mobile"
   install -Dm644 assets/qfluidsynth-mobile.desktop "$pkgdir/usr/share/applications/qfluidsynth-mobile.desktop"
-  install -Dm644 assets/alarm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/qfluidsynth-mobile.svg"
+  install -Dm644 assets/qfluidsynth-mobile.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/qfluidsynth-mobile.svg"
 }

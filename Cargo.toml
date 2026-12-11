@@ -2,7 +2,7 @@
 name = "qfluidsynth-mobile"
 version = "0.1.0"
 edition = "2021"
-description = "Réveil mobile dont les sonneries sont synthétisées par FluidSynth à partir d'un SoundFont"
+description = "Contrôleur de clavier MIDI USB sous Linux : FluidSynth reçoit les notes du clavier ALSA et les synthétise via un SoundFont"
 
 [dependencies]
 cpal = "0.15"

@@ -7,7 +7,7 @@ fn main() {
         .expect("libfluidsynth introuvable : installez fluidsynth et pkg-config");
 
     CxxQtBuilder::new_qml_module(
-        QmlModule::new("com.synthalarm")
+        QmlModule::new("com.qfluidsynthmobile")
             .version(1, 0)
             .qml_file("qml/Main.qml"),
     )

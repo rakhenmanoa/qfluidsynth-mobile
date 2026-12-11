@@ -1,4 +1,4 @@
-//! Synthèse FluidSynth : alarmes, clavier MIDI et sortie CPAL.
+//! Synthèse FluidSynth : clavier MIDI et sortie CPAL.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
@@ -9,23 +9,23 @@ use std::os::raw::{c_char, c_double, c_float, c_int, c_void};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+/// Motif joué par l'aperçu sonore (bouton « Tester »).
 const BASE_KEY: u8 = 72;
 const TICK_SECONDS: f32 = 0.22;
 const NOTE_SECONDS: f32 = 0.15;
 const NOTE_VELOCITY: c_int = 104;
 
-const MOTIF: [i8; 16] = [
+const PREVIEW_MOTIF: [i8; 16] = [
     0, 12, 7, 12, 15, 12, 7, 12, 0, 12, 7, 12, 19, 15, 12, 7,
 ];
 
 #[derive(Clone, Copy)]
 pub enum AudioCommand {
-    StartAlarm {
+    StartPreview {
         program: u8,
-        volume: f32,
         seconds: f32,
     },
-    StopAlarm,
+    StopPreview,
     MidiNoteOn {
         channel: u8,
         note: u8,
@@ -175,7 +175,7 @@ pub fn list_midi_inputs() -> Vec<(String, String)> {
         Ok(s) => s,
         Err(_) => return out,
     };
-    let _ = seq.set_client_name(std::ffi::CStr::from_bytes_with_nul(b"synth-alarm\0").unwrap());
+    let _ = seq.set_client_name(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile\0").unwrap());
     for client in alsa::seq::ClientIter::new(&seq) {
         let cid = client.get_client();
         let cname = client.get_name().unwrap_or("?").to_string();
@@ -198,8 +198,8 @@ struct Player {
     gain: f32,
     sample_rate: u32,
 
-    // Alarm sequencer
-    playing_alarm: bool,
+    // Aperçu sonore
+    playing_preview: bool,
     frames_left: Option<u64>,
     frames_to_tick: u32,
     note_frames_left: u32,
@@ -216,7 +216,7 @@ impl Player {
             active_sfont: active,
             gain,
             sample_rate,
-            playing_alarm: false,
+            playing_preview: false,
             frames_left: None,
             frames_to_tick: 0,
             note_frames_left: 0,
@@ -244,26 +244,24 @@ impl Player {
         unsafe { fluid_synth_set_gain(self.fluid.synth, 0.8 * self.gain); }
     }
 
-    fn stop_alarm(&mut self) {
+    fn stop_preview(&mut self) {
         if let Some(key) = self.active_key.take() {
             unsafe { fluid_synth_noteoff(self.fluid.synth, 0, key as c_int); }
         }
         unsafe { fluid_synth_all_sounds_off(self.fluid.synth, 0); }
         self.apply_gain();
-        self.playing_alarm = false;
+        self.playing_preview = false;
         self.frames_left = None;
         self.note_frames_left = 0;
         self.frames_to_tick = 0;
         self.step = 0;
     }
 
-    fn start_alarm(&mut self, program: u8, volume: f32, seconds: f32) {
-        self.stop_alarm();
+    fn start_preview(&mut self, program: u8, seconds: f32) {
+        self.stop_preview();
         self.select_program(0, program);
         self.apply_gain();
-        // volume scales gain temporarily via synth gain
-        unsafe { fluid_synth_set_gain(self.fluid.synth, 0.8 * self.gain * volume.clamp(0.0, 1.0).max(0.01)); }
-        self.playing_alarm = true;
+        self.playing_preview = true;
         self.step = 0;
         self.frames_to_tick = 0;
         self.frames_left = if seconds > 0.0 {
@@ -275,8 +273,8 @@ impl Player {
 
     fn apply(&mut self, command: AudioCommand) {
         match command {
-            AudioCommand::StartAlarm { program, volume, seconds } => self.start_alarm(program, volume, seconds),
-            AudioCommand::StopAlarm => self.stop_alarm(),
+            AudioCommand::StartPreview { program, seconds } => self.start_preview(program, seconds),
+            AudioCommand::StopPreview => self.stop_preview(),
             AudioCommand::MidiNoteOn { channel, note, velocity } => {
                 if velocity == 0 {
                     unsafe { fluid_synth_noteoff(self.fluid.synth, channel as c_int, note as c_int); }
@@ -329,7 +327,7 @@ impl Player {
         if let Some(key) = self.active_key.take() {
             unsafe { fluid_synth_noteoff(self.fluid.synth, 0, key as c_int); }
         }
-        let offset = MOTIF[self.step % MOTIF.len()];
+        let offset = PREVIEW_MOTIF[self.step % PREVIEW_MOTIF.len()];
         let key = (BASE_KEY as i16 + offset as i16).clamp(0, 127) as u8;
         unsafe { fluid_synth_noteon(self.fluid.synth, 0, key as c_int, NOTE_VELOCITY); }
         self.active_key = Some(key);
@@ -338,10 +336,10 @@ impl Player {
     }
 
     fn advance(&mut self, frames: u32) {
-        if !self.playing_alarm { return; }
+        if !self.playing_preview { return; }
         if let Some(left) = self.frames_left {
             if left <= frames as u64 {
-                self.stop_alarm();
+                self.stop_preview();
                 return;
             }
             self.frames_left = Some(left - frames as u64);
@@ -460,14 +458,14 @@ impl SynthAudio {
         })
     }
 
-    pub fn start_alarm(&self, program: u8, volume: f32, seconds: f32) {
+    pub fn start_preview(&self, program: u8, seconds: f32) {
         if let Ok(mut p) = self.producer.lock() {
-            let _ = p.try_push(AudioCommand::StartAlarm { program, volume, seconds });
+            let _ = p.try_push(AudioCommand::StartPreview { program, seconds });
         }
     }
-    pub fn stop_alarm(&self) {
+    pub fn stop_preview(&self) {
         if let Ok(mut p) = self.producer.lock() {
-            let _ = p.try_push(AudioCommand::StopAlarm);
+            let _ = p.try_push(AudioCommand::StopPreview);
         }
     }
     pub fn midi_note_on(&self, channel: u8, note: u8, velocity: u8) {
