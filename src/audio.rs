@@ -454,6 +454,71 @@ pub fn list_midi_inputs() -> Vec<(String, String)> {
     out
 }
 
+/// Surveille les annonces du séquenceur ALSA (`System:Announce`) et lève
+/// `changed` dès qu'un port ou un client MIDI apparaît ou disparaît. Permet
+/// de rafraîchir la liste sans bouton.
+///
+/// Le fil vit aussi longtemps que l'application : la lecture ALSA est
+/// bloquante (c'est le seul mode où les annonces arrivent réellement).
+pub fn watch_device_changes(changed: Arc<std::sync::atomic::AtomicBool>) {
+    use alsa::seq::{Addr, EventType, PortCap, PortSubscribe, PortType, Seq};
+    let seq = match Seq::open(None, None, true) {
+        Ok(seq) => seq,
+        Err(_) => return,
+    };
+    let _ = seq.set_client_name(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile watch\0").unwrap());
+    // Port de *destination* (WRITE | SUBS_WRITE) : c'est le sens dans lequel
+    // les annonces arrivent. Avec READ | SUBS_READ l'abonnement réussit mais
+    // aucun événement n'est livré.
+    let port = match seq.create_simple_port(
+        std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile watch\0").unwrap(),
+        PortCap::WRITE | PortCap::SUBS_WRITE,
+        PortType::APPLICATION,
+    ) {
+        Ok(port) => port,
+        Err(_) => return,
+    };
+    let our_client = match seq.client_id() {
+        Ok(client) => client,
+        Err(_) => return,
+    };
+    let subscribe = match PortSubscribe::empty() {
+        Ok(subscribe) => subscribe,
+        Err(_) => return,
+    };
+    // 0:1 = System:Announce.
+    subscribe.set_sender(Addr { client: 0, port: 1 });
+    subscribe.set_dest(Addr {
+        client: our_client,
+        port,
+    });
+    if seq.subscribe_port(&subscribe).is_err() {
+        return;
+    }
+
+    let mut input = seq.input();
+    loop {
+        // `true` est indispensable : sans lecture effective côté noyau, la
+        // file locale reste vide et aucune annonce n'arrive.
+        match input.event_input_pending(true) {
+            Ok(n) if n > 0 => {
+                if let Ok(event) = input.event_input() {
+                    match event.get_type() {
+                        EventType::PortStart
+                        | EventType::PortExit
+                        | EventType::ClientStart
+                        | EventType::ClientExit => {
+                            changed.store(true, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => std::thread::sleep(std::time::Duration::from_millis(200)),
+        }
+    }
+}
+
 /// Ports RawMIDI matériels (`hw:N,0,0`) avec nom de carte (ex. Yamaha).
 pub fn list_rawmidi_ports() -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -1121,6 +1186,44 @@ mod fx_tests {
             .iter()
             .find(|path| Path::new(path).is_file())
             .map(|path| path.to_string())
+    }
+
+    /// Brancher un clavier doit être vu sans bouton : on crée un port MIDI
+    /// comme le ferait un périphérique et on attend l'annonce ALSA.
+    #[test]
+    fn device_watch_reports_a_new_midi_port() {
+        use alsa::seq::{PortCap, PortType};
+        use std::sync::atomic::AtomicBool;
+
+        let changed = Arc::new(AtomicBool::new(false));
+        let changed_for_thread = changed.clone();
+        // Fil de surveillance : il vit jusqu'à la fin du processus (lecture
+        // ALSA bloquante), on ne le rejoint donc pas.
+        std::thread::spawn(move || watch_device_changes(changed_for_thread));
+        // Laisse le temps de s'abonner à System:Announce.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        changed.store(false, Ordering::Relaxed);
+
+        let seq = alsa::seq::Seq::open(None, None, true).expect("séquenceur ALSA disponible");
+        let _ = seq.set_client_name(std::ffi::CStr::from_bytes_with_nul(b"qfs-test-device\0").unwrap());
+        let _port = seq
+            .create_simple_port(
+                std::ffi::CStr::from_bytes_with_nul(b"probe\0").unwrap(),
+                PortCap::READ | PortCap::SUBS_READ,
+                PortType::MIDI_GENERIC,
+            )
+            .expect("création du port de test");
+
+        let mut seen = false;
+        for _ in 0..40 {
+            if changed.load(Ordering::Relaxed) {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        assert!(seen, "un nouveau port MIDI doit être signalé à l'interface");
     }
 
     /// Un changement de réglage ferme le flux puis en ouvre un autre :

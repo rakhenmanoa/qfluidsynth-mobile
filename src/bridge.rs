@@ -116,6 +116,9 @@ pub mod qobject {
         #[qinvokable]
         fn refresh_audio_stats(self: Pin<&mut MidiController>);
 
+        #[qinvokable]
+        fn poll_device_changes(self: Pin<&mut MidiController>);
+
     }
 
     impl cxx_qt::Threading for MidiController {}
@@ -239,6 +242,13 @@ pub struct MidiControllerRust {
     midi_stop: Option<Arc<AtomicBool>>,
     midi_thread: Option<std::thread::JoinHandle<()>>,
     started: Arc<AtomicBool>,
+    /// Levé par l'observateur du séquenceur ALSA au branchement/débranchement
+    /// d'un périphérique MIDI.
+    devices_changed: Arc<AtomicBool>,
+    /// Dernière liste d'entrées MIDI connue : les annonces ALSA concernent
+    /// aussi nos propres clients transitoires, on ne rafraîchit donc que si
+    /// la liste a réellement changé (sinon boucle sans fin).
+    last_midi_inputs: Vec<(String, String)>,
 }
 
 impl Default for MidiControllerRust {
@@ -292,6 +302,8 @@ impl Default for MidiControllerRust {
             midi_stop: None,
             midi_thread: None,
             started: Arc::new(AtomicBool::new(false)),
+            devices_changed: Arc::new(AtomicBool::new(false)),
+            last_midi_inputs: Vec::new(),
         }
     }
 }
@@ -355,6 +367,11 @@ impl qobject::MidiController {
         if self.rust().started.swap(true, Ordering::SeqCst) {
             return;
         }
+
+        // Un fil surveille les annonces ALSA : brancher ou débrancher un
+        // clavier se voit sans passer par « Rafraîchir ».
+        let changed = Arc::clone(&self.rust().devices_changed);
+        std::thread::spawn(move || crate::audio::watch_device_changes(changed));
 
         self.as_mut().refresh_devices();
         let midi_id = self.rust().settings.midi_input.clone();
@@ -537,6 +554,55 @@ impl qobject::MidiController {
         )));
     }
 
+    /// Appelé par le Timer QML : rafraîchit la liste des périphériques et
+    /// reprend le clavier lorsque l'observateur ALSA a signalé un changement.
+    pub fn poll_device_changes(mut self: Pin<&mut Self>) {
+        if !self.rust().devices_changed.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let current = crate::audio::list_midi_inputs();
+        if current == self.rust().last_midi_inputs {
+            return;
+        }
+        self.as_mut().rust_mut().last_midi_inputs = current.clone();
+        let json: Vec<serde_json::Value> = current
+            .iter()
+            .map(|(id, label)| serde_json::json!({ "id": id, "label": label }))
+            .collect();
+        self.as_mut().set_midi_inputs_json(QString::from(
+            &serde_json::to_string(&json).unwrap_or_else(|_| "[]".to_string()),
+        ));
+        self.as_mut().reconnect_midi_input();
+    }
+
+    /// Retrouve le clavier sélectionné après un rebranchement : son
+    /// identifiant ALSA change, son libellé non.
+    fn reconnect_midi_input(mut self: Pin<&mut Self>) {
+        let current = self.rust().settings.midi_input.clone();
+        if current.is_empty() {
+            return;
+        }
+        let inputs = crate::audio::list_midi_inputs();
+        if inputs.iter().any(|(id, _)| id == &current) {
+            return; // toujours branché
+        }
+        let label = self.rust().settings.midi_input_label.clone();
+        let found = inputs
+            .iter()
+            .find(|(_, candidate)| !label.is_empty() && candidate == &label)
+            .map(|(id, label)| (id.clone(), label.clone()));
+        match found {
+            Some((id, label)) => {
+                self.as_mut().apply_midi_input(&QString::from(&id));
+                self.as_mut()
+                    .set_status_text(QString::from(&format!("Clavier rebranché : {label}")));
+            }
+            None => self.as_mut().set_status_text(QString::from(
+                "Clavier débranché — rebranchez-le, il sera repris automatiquement.",
+            )),
+        }
+    }
+
     /// Rafraîchit les compteurs de diagnostic (appelé par un Timer QML).
     pub fn refresh_audio_stats(mut self: Pin<&mut Self>) {
         let (underruns, active, peak) = match self.rust().audio.as_ref() {
@@ -687,7 +753,18 @@ impl qobject::MidiController {
         }
 
         let id = id.to_string();
-        self.as_mut().rust_mut().settings.midi_input = id.clone();
+        // Le libellé est retenu : il survit au rebranchement, contrairement à
+        // l'identifiant ALSA qui change ("24:0" devient "28:0").
+        let label = crate::audio::list_midi_inputs()
+            .into_iter()
+            .find(|(input_id, _)| input_id == &id)
+            .map(|(_, label)| label)
+            .unwrap_or_default();
+        {
+            let settings = &mut self.as_mut().rust_mut().settings;
+            settings.midi_input = id.clone();
+            settings.midi_input_label = label;
+        }
         self.as_mut().set_midi_input(QString::from(&id));
 
         if !id.is_empty() {
@@ -801,6 +878,7 @@ impl qobject::MidiController {
         let outs = list_output_devices();
         self.as_mut().set_output_devices_json(QString::from(&serde_json::to_string(&outs).unwrap_or_else(|_| "[]".to_string())));
         let midis = list_midi_inputs();
+        self.as_mut().rust_mut().last_midi_inputs = midis.clone();
         let midi_json: Vec<serde_json::Value> = midis.iter().map(|(id, label)| serde_json::json!({"id": id, "label": label})).collect();
         self.as_mut().set_midi_inputs_json(QString::from(&serde_json::to_string(&midi_json).unwrap_or_else(|_| "[]".to_string())));
         let sfs = self.rust().settings.soundfonts.clone();

@@ -104,7 +104,10 @@ ApplicationWindow {
         interval: 800
         running: root.visible
         repeat: true
-        onTriggered: controller.refresh_audio_stats()
+        onTriggered: {
+            controller.refresh_audio_stats()
+            controller.poll_device_changes()
+        }
     }
 
     Component.onCompleted: {

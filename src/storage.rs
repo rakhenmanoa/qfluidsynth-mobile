@@ -31,6 +31,10 @@ pub struct Settings {
     pub output_device: String,
     #[serde(default)]
     pub midi_input: String,
+    /// Libellé du clavier sélectionné : l'identifiant ALSA change à chaque
+    /// rebranchement, le libellé permet de retrouver le même appareil.
+    #[serde(default)]
+    pub midi_input_label: String,
     #[serde(default = "default_gain")]
     pub gain: f32,
     #[serde(default = "default_local_control")]
@@ -111,6 +115,7 @@ impl Default for Settings {
             active_soundfont: 0,
             output_device: String::new(),
             midi_input: String::new(),
+            midi_input_label: String::new(),
             gain: crate::audio::DEFAULT_GAIN,
             local_control: false,
             program: 0,
