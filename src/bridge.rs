@@ -128,7 +128,6 @@ use crate::storage::Settings;
 use alsa;
 use cxx_qt::CxxQtType;
 use cxx_qt_lib::QString;
-use ringbuf::traits::Producer;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -234,6 +233,9 @@ pub struct MidiControllerRust {
 
     settings: Settings,
     audio: Option<SynthAudio>,
+    /// File de commandes indépendante du flux : elle survit aux changements
+    /// de fréquence, de tampon ou de moteur.
+    commands: crate::audio::CommandSender,
     midi_stop: Option<Arc<AtomicBool>>,
     midi_thread: Option<std::thread::JoinHandle<()>>,
     started: Arc<AtomicBool>,
@@ -286,6 +288,7 @@ impl Default for MidiControllerRust {
             peak_voices: 0,
             settings: config.settings,
             audio: None,
+            commands: crate::audio::CommandSender::default(),
             midi_stop: None,
             midi_thread: None,
             started: Arc::new(AtomicBool::new(false)),
@@ -299,6 +302,29 @@ impl MidiControllerRust {
     /// coupait la sortie à chaque aperçu ou sélection de clavier.
     /// Les appelants qui ont réellement besoin d'un moteur neuf mettent
     /// d'abord `self.audio = None`.
+    /// Ferme le flux courant puis en ouvre un neuf, en réessayant : le
+    /// pilote peut mettre un court instant à libérer le périphérique, et sans
+    /// nouvelle tentative l'application restait muette jusqu'au redémarrage.
+    fn rebuild_engine(&mut self) -> Result<(), String> {
+        // La file est détachée avant la fermeture : plus aucune commande ne
+        // vise le moteur qui va disparaître.
+        self.commands.detach();
+        self.audio = None;
+        let mut last_err = String::new();
+        for attempt in 0..3 {
+            match self.ensure_audio() {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = err;
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     fn ensure_audio(&mut self) -> Result<(), String> {
         if self.audio.is_some() {
             return Ok(());
@@ -317,6 +343,7 @@ impl MidiControllerRust {
                 interp_method: self.settings.interp_method,
                 cpu_cores: self.settings.cpu_cores,
             },
+            self.commands.clone(),
         )?;
         self.audio = Some(audio);
         Ok(())
@@ -386,8 +413,7 @@ impl qobject::MidiController {
         let name = name.to_string();
         self.as_mut().rust_mut().settings.output_device = name.clone();
         self.as_mut().set_output_device(QString::from(&name));
-        self.as_mut().rust_mut().audio = None;
-        let _ = self.as_mut().rust_mut().ensure_audio();
+        let _ = self.as_mut().rust_mut().rebuild_engine();
         self.as_mut().persist();
         self.as_mut().refresh_devices();
     }
@@ -545,8 +571,7 @@ impl qobject::MidiController {
             sample_rate: self.rust().settings.sample_rate,
             buffer_frames: self.rust().settings.buffer_frames,
         });
-        self.as_mut().rust_mut().audio = None;
-        match self.as_mut().rust_mut().ensure_audio() {
+        match self.as_mut().rust_mut().rebuild_engine() {
             Ok(()) => {
                 let actual = self.rust().audio.as_ref().map(|audio| audio.config);
                 let described = self
@@ -566,6 +591,12 @@ impl qobject::MidiController {
                 self.as_mut().set_sample_rate(actual.map(|a| a.sample_rate).unwrap_or(0) as i32);
                 self.as_mut()
                     .set_buffer_frames(actual.map(|a| a.buffer_frames).unwrap_or(0) as i32);
+                // Le nouveau moteur repart sur le programme enregistré, sinon
+                // l'instrument choisi serait perdu à chaque réglage.
+                let program = self.rust().settings.program;
+                if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
+                    audio.midi_program_change(0, program);
+                }
                 self.as_mut().set_status_text(QString::from(&format!(
                     "{subject} appliquée : {described}."
                 )));
@@ -601,8 +632,7 @@ impl qobject::MidiController {
         }
         self.as_mut().set_soundfont_path(QString::from(&cleaned));
         self.as_mut().set_soundfont_ok(true);
-        self.as_mut().rust_mut().audio = None;
-        let _ = self.as_mut().rust_mut().ensure_audio();
+        let _ = self.as_mut().rust_mut().rebuild_engine();
         self.as_mut().persist();
         self.as_mut().refresh_devices();
         self.as_mut().set_status_text(QString::from(&format!("SoundFont ajouté : {cleaned}")));
@@ -620,8 +650,7 @@ impl qobject::MidiController {
             }
             settings.soundfont = settings.soundfonts[settings.active_soundfont].clone();
         }
-        self.as_mut().rust_mut().audio = None;
-        let _ = self.as_mut().rust_mut().ensure_audio();
+        let _ = self.as_mut().rust_mut().rebuild_engine();
         self.as_mut().persist();
         self.as_mut().refresh_devices();
     }
@@ -662,10 +691,11 @@ impl qobject::MidiController {
         self.as_mut().set_midi_input(QString::from(&id));
 
         if !id.is_empty() {
-            // Ensure audio exists for the producer.
+            // Ensure audio exists, puis route les notes vers la file stable :
+            // elle reste valide si le flux est reconstruit ensuite.
             let _ = self.as_mut().rust_mut().ensure_audio();
-            if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
-                let producer = Arc::clone(&audio.producer);
+            {
+                let producer = self.rust().commands.clone();
                 let stop = Arc::new(AtomicBool::new(false));
                 let stop_clone = Arc::clone(&stop);
                 let id_for_thread = id.clone();
@@ -720,34 +750,26 @@ impl qobject::MidiController {
                                         alsa::seq::EventType::Noteon => {
                                             if let Some(n) = ev.get_data::<EvNote>() {
                                                 if n.velocity == 0 {
-                                                    if let Ok(mut p) = producer.lock() {
-                                                        let _ = p.try_push(AudioCommand::MidiNoteOff { channel: n.channel, note: n.note });
-                                                    }
-                                                } else if let Ok(mut p) = producer.lock() {
-                                                    let _ = p.try_push(AudioCommand::MidiNoteOn { channel: n.channel, note: n.note, velocity: n.velocity });
+                                                    producer.push(AudioCommand::MidiNoteOff { channel: n.channel, note: n.note });
+                                                } else {
+                                                    producer.push(AudioCommand::MidiNoteOn { channel: n.channel, note: n.note, velocity: n.velocity });
                                                 }
                                             }
                                         }
                                         alsa::seq::EventType::Noteoff => {
                                             if let Some(n) = ev.get_data::<EvNote>() {
-                                                if let Ok(mut p) = producer.lock() {
-                                                    let _ = p.try_push(AudioCommand::MidiNoteOff { channel: n.channel, note: n.note });
-                                                }
+                                                producer.push(AudioCommand::MidiNoteOff { channel: n.channel, note: n.note });
                                             }
                                         }
                                         alsa::seq::EventType::Pgmchange => {
                                             if let Some(c) = ev.get_data::<EvCtrl>() {
-                                                if let Ok(mut p) = producer.lock() {
-                                                    let _ = p.try_push(AudioCommand::MidiProgramChange { channel: c.channel, program: c.value as u8 });
-                                                }
+                                                producer.push(AudioCommand::MidiProgramChange { channel: c.channel, program: c.value as u8 });
                                             }
                                         }
                                         alsa::seq::EventType::Controller => {
                                             if let Some(c) = ev.get_data::<EvCtrl>() {
                                                 if c.param == 120 || c.param == 123 {
-                                                    if let Ok(mut p) = producer.lock() {
-                                                        let _ = p.try_push(AudioCommand::MidiAllNotesOff);
-                                                    }
+                                                    producer.push(AudioCommand::MidiAllNotesOff);
                                                 }
                                             }
                                         }

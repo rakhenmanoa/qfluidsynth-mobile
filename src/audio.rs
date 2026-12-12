@@ -290,8 +290,8 @@ extern "C" {
     fn fluid_synth_write_s16(synth: *mut FluidSynth, len: c_int, lout: *mut c_void, loff: c_int, lincr: c_int, rout: *mut c_void, roff: c_int, rincr: c_int) -> c_int;
 }
 
-/// Getions utilisées uniquement pour vérifier, en test, que les réglages
-/// atteignent réellement le moteur FluidSynth.
+// Getters utilisés uniquement pour vérifier, en test, que les réglages
+// atteignent réellement le moteur FluidSynth.
 #[cfg(test)]
 extern "C" {
     fn fluid_synth_get_reverb_roomsize(synth: *mut FluidSynth) -> c_double;
@@ -856,9 +856,43 @@ pub fn sync_pipewire_latency(config: AudioConfig) {
     );
 }
 
+/// Envoi de commandes vers le moteur audio, **stable** même quand le flux est
+/// reconstruit : le thread MIDI en garde une copie. Sans cela, changer la
+/// fréquence ou le tampon jetait la file de commandes et les notes suivantes
+/// étaient poussées dans le vide jusqu'au redémarrage de l'application.
+#[derive(Clone, Default)]
+pub struct CommandSender {
+    producer: Arc<Mutex<Option<HeapProd<AudioCommand>>>>,
+}
+
+impl CommandSender {
+    pub fn push(&self, command: AudioCommand) {
+        if let Ok(mut guard) = self.producer.lock() {
+            if let Some(producer) = guard.as_mut() {
+                let _ = producer.try_push(command);
+            }
+        }
+    }
+
+    /// Branché par le nouveau flux au moment où il démarre.
+    fn install(&self, producer: HeapProd<AudioCommand>) {
+        if let Ok(mut guard) = self.producer.lock() {
+            *guard = Some(producer);
+        }
+    }
+
+    /// Détache la file quand le flux se ferme : les commandes suivantes sont
+    /// ignorées plutôt que d'accumuler pour un flux qui n'existe plus.
+    pub fn detach(&self) {
+        if let Ok(mut guard) = self.producer.lock() {
+            *guard = None;
+        }
+    }
+}
+
 pub struct SynthAudio {
     _stream: Stream,
-    pub producer: Arc<Mutex<HeapProd<AudioCommand>>>,
+    pub commands: CommandSender,
     /// Configuration réellement obtenue (le pilote peut en imposer une
     /// autre).
     pub config: AudioConfig,
@@ -878,6 +912,7 @@ impl SynthAudio {
         fx: &SynthFxOptions,
         audio: AudioConfig,
         engine: EngineOptions,
+        commands: CommandSender,
     ) -> Result<Self, String> {
         let requested = audio.clamped();
         let host = cpal::default_host();
@@ -967,7 +1002,6 @@ impl SynthAudio {
         player.set_stats(stats.clone());
         let rb = HeapRb::<AudioCommand>::new(512);
         let (producer, mut consumer) = rb.split();
-        let producer = Arc::new(Mutex::new(producer));
 
         // Applique dès l'ouverture le gain et les effets enregistrés
         // (create_fluid ne met que les valeurs des réglages `synth.*` ; le
@@ -1021,10 +1055,13 @@ impl SynthAudio {
         .map_err(|e| format!("Impossible d'ouvrir la sortie audio: {e}"))?;
 
         stream.play().map_err(|e| format!("Impossible de démarrer la sortie audio: {e}"))?;
+        // Le flux tourne : à partir de maintenant les commandes (thread MIDI,
+        // curseurs) visent cette file, même si elles ont été envoyées avant.
+        commands.install(producer);
 
         Ok(Self {
             _stream: stream,
-            producer,
+            commands,
             config: AudioConfig {
                 sample_rate,
                 buffer_frames,
@@ -1051,34 +1088,22 @@ impl SynthAudio {
     }
 
     pub fn start_preview(&self, program: u8, seconds: f32) {
-        if let Ok(mut p) = self.producer.lock() {
-            let _ = p.try_push(AudioCommand::StartPreview { program, seconds });
-        }
+        self.commands.push(AudioCommand::StartPreview { program, seconds });
     }
     pub fn stop_preview(&self) {
-        if let Ok(mut p) = self.producer.lock() {
-            let _ = p.try_push(AudioCommand::StopPreview);
-        }
+        self.commands.push(AudioCommand::StopPreview);
     }
     pub fn midi_program_change(&self, channel: u8, program: u8) {
-        if let Ok(mut p) = self.producer.lock() {
-            let _ = p.try_push(AudioCommand::MidiProgramChange { channel, program });
-        }
+        self.commands.push(AudioCommand::MidiProgramChange { channel, program });
     }
     pub fn set_active_soundfont(&self, index: usize) {
-        if let Ok(mut p) = self.producer.lock() {
-            let _ = p.try_push(AudioCommand::SetActiveSoundfont(index));
-        }
+        self.commands.push(AudioCommand::SetActiveSoundfont(index));
     }
     pub fn set_gain(&self, gain: f32) {
-        if let Ok(mut p) = self.producer.lock() {
-            let _ = p.try_push(AudioCommand::SetGain(gain));
-        }
+        self.commands.push(AudioCommand::SetGain(gain));
     }
     pub fn set_fx_options(&self, fx: SynthFxOptions) {
-        if let Ok(mut p) = self.producer.lock() {
-            let _ = p.try_push(AudioCommand::SetFxOptions(fx));
-        }
+        self.commands.push(AudioCommand::SetFxOptions(fx));
     }
 }
 
@@ -1096,6 +1121,92 @@ mod fx_tests {
             .iter()
             .find(|path| Path::new(path).is_file())
             .map(|path| path.to_string())
+    }
+
+    /// Un changement de réglage ferme le flux puis en ouvre un autre :
+    /// l'ouverture suivante doit réussir sans redémarrer l'application.
+    #[test]
+    fn reopening_the_stream_after_drop_succeeds() {
+        let _guard = AUDIO_TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(sf) = test_soundfont() else {
+            eprintln!("aucun SoundFont de test, test ignoré");
+            return;
+        };
+        let configs = [
+            AudioConfig::default(),
+            AudioConfig {
+                sample_rate: 44_100,
+                buffer_frames: 256,
+            },
+            AudioConfig::default(),
+        ];
+        let commands = CommandSender::default();
+        for (round, config) in configs.into_iter().enumerate() {
+            let audio = SynthAudio::new(
+                &[sf.clone()],
+                0,
+                "",
+                DEFAULT_GAIN,
+                &SynthFxOptions::default(),
+                config,
+                EngineOptions::default(),
+                commands.clone(),
+            );
+            match audio {
+                Ok(ref audio) => eprintln!("réouverture {round} : {}", audio.describe()),
+                Err(err) => panic!("réouverture {round} impossible : {err}"),
+            }
+            commands.detach();
+            drop(audio);
+        }
+    }
+
+    /// Après un changement de réglage (flux reconstruit), les commandes
+    /// envoyées par un canal créé *avant* la reconstruction doivent encore
+    /// atteindre le nouveau moteur : c'est le cas du thread MIDI.
+    #[test]
+    fn commands_survive_a_stream_rebuild() {
+        let _guard = AUDIO_TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(sf) = test_soundfont() else {
+            eprintln!("aucun SoundFont de test, test ignoré");
+            return;
+        };
+        let commands = CommandSender::default();
+        let spawn = |config: AudioConfig| {
+            SynthAudio::new(
+                &[sf.clone()],
+                0,
+                "",
+                DEFAULT_GAIN,
+                &SynthFxOptions::default(),
+                config,
+                EngineOptions::default(),
+                commands.clone(),
+            )
+            .expect("sortie audio disponible pour le test")
+        };
+
+        let first = spawn(AudioConfig::default());
+        // Simule rebuild_audio : file détachée, ancien flux jeté, nouveau flux.
+        commands.detach();
+        drop(first);
+        let second = spawn(AudioConfig {
+            sample_rate: 44_100,
+            buffer_frames: 256,
+        });
+
+        // Le canal gardé par le thread MIDI est celui créé avant le rebuild.
+        commands.push(AudioCommand::MidiNoteOn {
+            channel: 0,
+            note: 60,
+            velocity: 100,
+        });
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(
+            second.stats.active_voices.load(Ordering::Relaxed) >= 1,
+            "la note doit atteindre le moteur reconstruit, pas l'ancien"
+        );
+        drop(second);
     }
 
     /// Le nombre de voix actives doit être publié vers l'interface depuis le
@@ -1155,6 +1266,7 @@ mod fx_tests {
             &SynthFxOptions::default(),
             requested,
             EngineOptions::default(),
+            CommandSender::default(),
         ) {
             Ok(audio) => {
                 eprintln!("sortie obtenue : {} (tampon fixe : {})", audio.describe(), audio.fixed_buffer);
