@@ -45,6 +45,40 @@ pub struct Settings {
     /// Taille du tampon audio en échantillons (latence).
     #[serde(default = "default_buffer_frames")]
     pub buffer_frames: u32,
+    /// Interpolation FluidSynth (0, 1, 4 ou 7).
+    #[serde(default = "default_interp")]
+    pub interp_method: i32,
+    /// Threads de rendu FluidSynth (`synth.cpu-cores`).
+    #[serde(default = "default_cpu_cores")]
+    pub cpu_cores: i32,
+    /// Presets d'effets enregistrés par l'utilisateur.
+    #[serde(default)]
+    pub custom_presets: Vec<CustomPreset>,
+}
+
+/// Jeu d'effets nommé, enregistré par l'utilisateur.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomPreset {
+    pub name: String,
+    pub fx: crate::audio::SynthFxOptions,
+}
+
+impl Default for CustomPreset {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            fx: crate::audio::SynthFxOptions::default(),
+        }
+    }
+}
+
+fn default_interp() -> i32 {
+    crate::audio::EngineOptions::default().interp_method
+}
+
+fn default_cpu_cores() -> i32 {
+    crate::audio::EngineOptions::default().cpu_cores
 }
 
 fn default_sample_rate() -> u32 {
@@ -83,6 +117,9 @@ impl Default for Settings {
             fx: crate::audio::SynthFxOptions::default(),
             sample_rate: crate::audio::DEFAULT_SAMPLE_RATE,
             buffer_frames: crate::audio::DEFAULT_BUFFER_FRAMES,
+            interp_method: crate::audio::EngineOptions::default().interp_method,
+            cpu_cores: crate::audio::EngineOptions::default().cpu_cores,
+            custom_presets: Vec::new(),
         }
     }
 }
@@ -148,6 +185,19 @@ pub fn load_from(path: &Path) -> ConfigFile {
     .clamped();
     config.settings.sample_rate = audio.sample_rate;
     config.settings.buffer_frames = audio.buffer_frames;
+    let engine = crate::audio::EngineOptions {
+        interp_method: config.settings.interp_method,
+        cpu_cores: config.settings.cpu_cores,
+    }
+    .clamped();
+    config.settings.interp_method = engine.interp_method;
+    config.settings.cpu_cores = engine.cpu_cores;
+    // Un preset utilisateur sans nom ou hors bornes ne doit pas casser la
+    // lecture de la configuration.
+    config.settings.custom_presets.retain(|preset| !preset.name.trim().is_empty());
+    for preset in &mut config.settings.custom_presets {
+        preset.fx = preset.fx.clamped();
+    }
     config
 }
 
@@ -248,6 +298,43 @@ mod tests {
         assert!(!loaded.settings.local_control);
         assert_eq!(loaded.settings.program, 11);
         assert!((loaded.settings.gain - 1.5).abs() < f32::EPSILON);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn engine_and_custom_presets_roundtrip() {
+        let path = temp_path("engine");
+        let mut config = ConfigFile::default();
+        config.settings.interp_method = 7;
+        config.settings.cpu_cores = 4;
+        config.settings.custom_presets.push(CustomPreset {
+            name: "Ma scène".to_string(),
+            fx: crate::audio::SynthFxOptions {
+                reverb_on: true,
+                reverb_room_size: 0.6,
+                ..crate::audio::SynthFxOptions::default()
+            },
+        });
+        save_to(&path, &config).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.settings.interp_method, 7);
+        assert_eq!(loaded.settings.cpu_cores, 4);
+        assert_eq!(loaded.settings.custom_presets.len(), 1);
+        assert_eq!(loaded.settings.custom_presets[0].name, "Ma scène");
+        assert!(loaded.settings.custom_presets[0].fx.reverb_on);
+
+        // Valeurs invalides : interpolation inconnue, nom vide, preset hors bornes.
+        std::fs::write(
+            &path,
+            r#"{"settings":{"interp_method":3,"cpu_cores":99,"custom_presets":[{"name":"  ","fx":{}},{"name":"ok","fx":{"chorus_nr":500}}]}}"#,
+        )
+        .unwrap();
+        let cleaned = load_from(&path);
+        assert_eq!(cleaned.settings.interp_method, 4, "interpolation inconnue => défaut");
+        assert_eq!(cleaned.settings.cpu_cores, 16);
+        assert_eq!(cleaned.settings.custom_presets.len(), 1);
+        assert_eq!(cleaned.settings.custom_presets[0].name, "ok");
+        assert_eq!(cleaned.settings.custom_presets[0].fx.chorus_nr, 99);
         let _ = std::fs::remove_file(path);
     }
 

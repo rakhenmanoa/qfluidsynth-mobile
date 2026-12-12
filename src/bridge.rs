@@ -36,6 +36,12 @@ pub mod qobject {
         #[qproperty(QString, fx_presets_json)]
         #[qproperty(i32, sample_rate)]
         #[qproperty(i32, buffer_frames)]
+        #[qproperty(i32, interp_method)]
+        #[qproperty(i32, cpu_cores)]
+        #[qproperty(QString, custom_presets_json)]
+        #[qproperty(i32, underruns)]
+        #[qproperty(i32, active_voices)]
+        #[qproperty(i32, peak_voices)]
         type MidiController = super::MidiControllerRust;
 
         #[qinvokable]
@@ -92,6 +98,24 @@ pub mod qobject {
         #[qinvokable]
         fn apply_buffer_frames(self: Pin<&mut MidiController>, frames: i32);
 
+        #[qinvokable]
+        fn apply_interp_method(self: Pin<&mut MidiController>, method: i32);
+
+        #[qinvokable]
+        fn apply_cpu_cores(self: Pin<&mut MidiController>, cores: i32);
+
+        #[qinvokable]
+        fn save_custom_preset(self: Pin<&mut MidiController>, name: &QString);
+
+        #[qinvokable]
+        fn apply_custom_preset(self: Pin<&mut MidiController>, index: i32);
+
+        #[qinvokable]
+        fn delete_custom_preset(self: Pin<&mut MidiController>, index: i32);
+
+        #[qinvokable]
+        fn refresh_audio_stats(self: Pin<&mut MidiController>);
+
     }
 
     impl cxx_qt::Threading for MidiController {}
@@ -131,6 +155,14 @@ fn fx_presets_json() -> String {
     let values: Vec<serde_json::Value> = crate::audio::FX_PRESETS
         .iter()
         .map(|preset| serde_json::json!({ "name": preset.name, "description": preset.description }))
+        .collect();
+    serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn custom_presets_json(presets: &[crate::storage::CustomPreset]) -> String {
+    let values: Vec<serde_json::Value> = presets
+        .iter()
+        .map(|preset| serde_json::json!({ "name": preset.name }))
         .collect();
     serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
 }
@@ -193,6 +225,12 @@ pub struct MidiControllerRust {
     fx_presets_json: QString,
     sample_rate: i32,
     buffer_frames: i32,
+    interp_method: i32,
+    cpu_cores: i32,
+    custom_presets_json: QString,
+    underruns: i32,
+    active_voices: i32,
+    peak_voices: i32,
 
     settings: Settings,
     audio: Option<SynthAudio>,
@@ -240,6 +278,12 @@ impl Default for MidiControllerRust {
             fx_presets_json: QString::from(&fx_presets_json()),
             sample_rate: config.settings.sample_rate as i32,
             buffer_frames: config.settings.buffer_frames as i32,
+            interp_method: config.settings.interp_method,
+            cpu_cores: config.settings.cpu_cores,
+            custom_presets_json: QString::from(&custom_presets_json(&config.settings.custom_presets)),
+            underruns: 0,
+            active_voices: 0,
+            peak_voices: 0,
             settings: config.settings,
             audio: None,
             midi_stop: None,
@@ -268,6 +312,10 @@ impl MidiControllerRust {
             crate::audio::AudioConfig {
                 sample_rate: self.settings.sample_rate,
                 buffer_frames: self.settings.buffer_frames,
+            },
+            crate::audio::EngineOptions {
+                interp_method: self.settings.interp_method,
+                cpu_cores: self.settings.cpu_cores,
             },
         )?;
         self.audio = Some(audio);
@@ -364,6 +412,118 @@ impl qobject::MidiController {
         self.as_mut().rust_mut().settings.sample_rate = hz;
         self.as_mut().set_sample_rate(hz as i32);
         self.as_mut().rebuild_audio("fréquence d'échantillonnage");
+    }
+
+    pub fn apply_interp_method(mut self: Pin<&mut Self>, method: i32) {
+        let engine = crate::audio::EngineOptions {
+            interp_method: method,
+            cpu_cores: self.rust().cpu_cores,
+        }
+        .clamped();
+        self.as_mut().rust_mut().settings.interp_method = engine.interp_method;
+        self.as_mut().set_interp_method(engine.interp_method);
+        self.as_mut().rebuild_audio("interpolation");
+    }
+
+    pub fn apply_cpu_cores(mut self: Pin<&mut Self>, cores: i32) {
+        let engine = crate::audio::EngineOptions {
+            interp_method: self.rust().interp_method,
+            cpu_cores: cores,
+        }
+        .clamped();
+        self.as_mut().rust_mut().settings.cpu_cores = engine.cpu_cores;
+        self.as_mut().set_cpu_cores(engine.cpu_cores);
+        self.as_mut().rebuild_audio("threads FluidSynth");
+    }
+
+    pub fn save_custom_preset(mut self: Pin<&mut Self>, name: &QString) {
+        let name = name.to_string().trim().to_string();
+        if name.is_empty() {
+            self.as_mut()
+                .set_status_text(QString::from("Donnez un nom au preset avant de l'enregistrer."));
+            return;
+        }
+        let fx = self.rust().settings.fx;
+        let presets = &mut self.as_mut().rust_mut().settings.custom_presets;
+        match presets.iter_mut().find(|preset| preset.name == name) {
+            Some(existing) => existing.fx = fx,
+            None => presets.push(crate::storage::CustomPreset {
+                name: name.clone(),
+                fx,
+            }),
+        }
+        // Un nom existant est mis à jour, pas dupliqué.
+        let json = custom_presets_json(&self.rust().settings.custom_presets);
+        self.as_mut().set_custom_presets_json(QString::from(&json));
+        self.as_mut().persist();
+        self.as_mut().set_status_text(QString::from(&format!(
+            "Preset « {name} » enregistré."
+        )));
+    }
+
+    pub fn apply_custom_preset(mut self: Pin<&mut Self>, index: i32) {
+        let Some(preset) = usize::try_from(index)
+            .ok()
+            .and_then(|index| self.rust().settings.custom_presets.get(index))
+        else {
+            return;
+        };
+        let name = preset.name.clone();
+        let fx = crate::audio::SynthFxOptions {
+            // La polyphonie reste celle de l'utilisateur, comme pour les
+            // presets intégrés.
+            polyphony: self.rust().polyphony,
+            ..preset.fx
+        }
+        .clamped();
+        self.as_mut().set_reverb_on(fx.reverb_on);
+        self.as_mut().set_reverb_room_size(fx.reverb_room_size as f32);
+        self.as_mut().set_reverb_damp(fx.reverb_damp as f32);
+        self.as_mut().set_reverb_level(fx.reverb_level as f32);
+        self.as_mut().set_reverb_width(fx.reverb_width as f32);
+        self.as_mut().set_chorus_on(fx.chorus_on);
+        self.as_mut().set_chorus_nr(fx.chorus_nr);
+        self.as_mut().set_chorus_level(fx.chorus_level as f32);
+        self.as_mut().set_chorus_speed(fx.chorus_speed as f32);
+        self.as_mut().set_chorus_depth(fx.chorus_depth as f32);
+        self.as_mut().set_chorus_type(fx.chorus_type);
+        self.as_mut().set_polyphony(fx.polyphony);
+        self.as_mut().apply_fx_options();
+        self.as_mut().persist();
+        self.as_mut()
+            .set_status_text(QString::from(&format!("Preset « {name} » appliqué.")));
+    }
+
+    pub fn delete_custom_preset(mut self: Pin<&mut Self>, index: i32) {
+        let Some(index) = usize::try_from(index).ok() else {
+            return;
+        };
+        if index >= self.rust().settings.custom_presets.len() {
+            return;
+        }
+        let removed = self.as_mut().rust_mut().settings.custom_presets.remove(index);
+        let json = custom_presets_json(&self.rust().settings.custom_presets);
+        self.as_mut().set_custom_presets_json(QString::from(&json));
+        self.as_mut().persist();
+        self.as_mut().set_status_text(QString::from(&format!(
+            "Preset « {} » supprimé.",
+            removed.name
+        )));
+    }
+
+    /// Rafraîchit les compteurs de diagnostic (appelé par un Timer QML).
+    pub fn refresh_audio_stats(mut self: Pin<&mut Self>) {
+        let (underruns, active, peak) = match self.rust().audio.as_ref() {
+            Some(audio) => (
+                audio.stats.underruns.load(Ordering::Relaxed),
+                audio.stats.active_voices.load(Ordering::Relaxed) as i32,
+                audio.stats.peak_voices.load(Ordering::Relaxed) as i32,
+            ),
+            None => (0, 0, 0),
+        };
+        self.as_mut().set_underruns(underruns.min(i32::MAX as u64) as i32);
+        self.as_mut().set_active_voices(active);
+        self.as_mut().set_peak_voices(peak);
     }
 
     pub fn apply_buffer_frames(mut self: Pin<&mut Self>, frames: i32) {

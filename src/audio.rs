@@ -17,6 +17,48 @@ pub const MAX_SAMPLE_RATE: u32 = 192_000;
 pub const MIN_BUFFER_FRAMES: u32 = 16;
 pub const MAX_BUFFER_FRAMES: u32 = 4_096;
 
+/// Réglages de moteur appliqués à la création du synthé FluidSynth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngineOptions {
+    /// Méthode d'interpolation FluidSynth : 0 = aucune, 1 = linéaire,
+    /// 4 = 4e ordre, 7 = 7e ordre (`fluid_synth_set_interp_method`).
+    pub interp_method: i32,
+    /// `synth.cpu-cores` : threads de rendu FluidSynth.
+    pub cpu_cores: i32,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        // 4 = interpolation du 4e ordre, valeur par défaut de FluidSynth.
+        Self {
+            interp_method: 4,
+            cpu_cores: 1,
+        }
+    }
+}
+
+impl EngineOptions {
+    pub fn clamped(self) -> Self {
+        let interp = match self.interp_method {
+            0 | 1 | 4 | 7 => self.interp_method,
+            _ => 4,
+        };
+        Self {
+            interp_method: interp,
+            cpu_cores: self.cpu_cores.clamp(1, 16),
+        }
+    }
+}
+
+/// Compteurs de diagnostic partagés entre le thread audio et l'interface :
+/// uniquement des atomiques, aucun verrou dans le callback.
+#[derive(Clone, Default)]
+pub struct StreamStats {
+    pub underruns: Arc<AtomicU64>,
+    pub active_voices: Arc<AtomicU32>,
+    pub peak_voices: Arc<AtomicU32>,
+}
+
 /// Configuration de la sortie audio choisie par l'utilisateur.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AudioConfig {
@@ -54,6 +96,7 @@ use ringbuf::{HeapProd, HeapRb};
 use std::ffi::CString;
 use std::os::raw::{c_char, c_double, c_float, c_int, c_void};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Motif joué par l'aperçu sonore (bouton « Tester »).
@@ -242,6 +285,8 @@ extern "C" {
     fn fluid_synth_set_chorus_group_depth(synth: *mut FluidSynth, fx_group: c_int, depth: c_double) -> c_int;
     fn fluid_synth_set_chorus_group_type(synth: *mut FluidSynth, fx_group: c_int, ty: c_int) -> c_int;
     fn fluid_synth_set_polyphony(synth: *mut FluidSynth, polyphony: c_int) -> c_int;
+    fn fluid_synth_set_interp_method(synth: *mut FluidSynth, chan: c_int, interp_method: c_int) -> c_int;
+    fn fluid_synth_get_active_voice_count(synth: *mut FluidSynth) -> c_int;
     fn fluid_synth_write_s16(synth: *mut FluidSynth, len: c_int, lout: *mut c_void, loff: c_int, lincr: c_int, rout: *mut c_void, roff: c_int, rincr: c_int) -> c_int;
 }
 
@@ -291,7 +336,13 @@ fn set_int(settings: *mut FluidSettings, name: &str, value: i32) {
     }
 }
 
-fn create_fluid(soundfonts: &[String], active: usize, sample_rate: u32, fx: &SynthFxOptions) -> Result<Fluid, String> {
+fn create_fluid(
+    soundfonts: &[String],
+    active: usize,
+    sample_rate: u32,
+    fx: &SynthFxOptions,
+    engine: EngineOptions,
+) -> Result<Fluid, String> {
     if soundfonts.is_empty() {
         return Err("Aucun SoundFont chargé".to_string());
     }
@@ -317,11 +368,16 @@ fn create_fluid(soundfonts: &[String], active: usize, sample_rate: u32, fx: &Syn
         // Pas de réglage `synth.chorus.type` dans FluidSynth : le type de
         // modulation passe uniquement par apply_fx() après création.
 
+        set_int(settings, "synth.cpu-cores", engine.clamped().cpu_cores);
+
         let synth = new_fluid_synth(settings);
         if synth.is_null() {
             delete_fluid_settings(settings);
             return Err("FluidSynth n'a pas pu être initialisé".to_string());
         }
+        // L'interpolation n'a pas de réglage `synth.*` : elle se règle par
+        // API, sur tous les canaux (-1).
+        fluid_synth_set_interp_method(synth, -1, engine.clamped().interp_method);
 
         let mut ids = Vec::with_capacity(soundfonts.len());
         for path in soundfonts {
@@ -358,7 +414,14 @@ fn create_fluid(soundfonts: &[String], active: usize, sample_rate: u32, fx: &Syn
 }
 
 pub fn validate_soundfont(path: &str) -> Result<(), String> {
-    create_fluid(&[path.to_string()], 0, 48_000, &SynthFxOptions::default()).map(|_| ())
+    create_fluid(
+        &[path.to_string()],
+        0,
+        48_000,
+        &SynthFxOptions::default(),
+        EngineOptions::default(),
+    )
+    .map(|_| ())
 }
 
 pub fn list_output_devices() -> Vec<String> {
@@ -555,6 +618,10 @@ struct Player {
     note_frames_left: u32,
     active_key: Option<u8>,
     step: usize,
+
+    /// Diagnostic : voix actives publiées toutes les quelques trames.
+    stats: StreamStats,
+    callbacks: u32,
 }
 
 impl Player {
@@ -574,7 +641,13 @@ impl Player {
             note_frames_left: 0,
             active_key: None,
             step: 0,
+            stats: StreamStats::default(),
+            callbacks: 0,
         }
+    }
+
+    fn set_stats(&mut self, stats: StreamStats) {
+        self.stats = stats;
     }
 
     fn tick_interval(&self) -> u32 {
@@ -742,6 +815,13 @@ impl Player {
     }
 
     fn render(&mut self, frames: usize, left: &mut [i16], right: &mut [i16]) {
+        // Publie le nombre de voix actives sans jamais bloquer le callback.
+        self.callbacks = self.callbacks.wrapping_add(1);
+        if self.callbacks % 16 == 0 {
+            let voices = unsafe { fluid_synth_get_active_voice_count(self.fluid.synth) }.max(0) as u32;
+            self.stats.active_voices.store(voices, Ordering::Relaxed);
+            self.stats.peak_voices.fetch_max(voices, Ordering::Relaxed);
+        }
         unsafe {
             fluid_synth_write_s16(
                 self.fluid.synth,
@@ -785,10 +865,20 @@ pub struct SynthAudio {
     /// `false` si le pilote a refusé un tampon fixe et qu'on a repris son
     /// tampon par défaut (latence non garantie).
     pub fixed_buffer: bool,
+    /// Compteurs de diagnostic (underruns, voix actives).
+    pub stats: StreamStats,
 }
 
 impl SynthAudio {
-    pub fn new(soundfonts: &[String], active: usize, output_device: &str, gain: f32, fx: &SynthFxOptions, audio: AudioConfig) -> Result<Self, String> {
+    pub fn new(
+        soundfonts: &[String],
+        active: usize,
+        output_device: &str,
+        gain: f32,
+        fx: &SynthFxOptions,
+        audio: AudioConfig,
+        engine: EngineOptions,
+    ) -> Result<Self, String> {
         let requested = audio.clamped();
         let host = cpal::default_host();
         let device = if output_device.is_empty() {
@@ -871,19 +961,26 @@ impl SynthAudio {
             return Err(format!("Format audio non supporté: {sample_format:?}"));
         }
 
-        let fluid = create_fluid(soundfonts, active, sample_rate, fx)?;
-        let player = Player::new(fluid, sample_rate, gain, *fx);
+        let fluid = create_fluid(soundfonts, active, sample_rate, fx, engine)?;
+        let mut player = Player::new(fluid, sample_rate, gain, *fx);
+        let stats = StreamStats::default();
+        player.set_stats(stats.clone());
         let rb = HeapRb::<AudioCommand>::new(512);
         let (producer, mut consumer) = rb.split();
         let producer = Arc::new(Mutex::new(producer));
 
-        let mut player = player;
         // Applique dès l'ouverture le gain et les effets enregistrés
         // (create_fluid ne met que les valeurs des réglages `synth.*` ; le
         // type de chorus, sans réglage équivalent, n'y passe pas).
         player.apply_gain();
         player.apply_fx(fx);
-        let err_fn = |err| eprintln!("Erreur du flux audio de sortie: {err}");
+        // Chaque erreur du callback correspond à un défaut de tampon
+        // (underrun/xrun) : on la compte pour l'afficher dans l'interface.
+        let underruns = Arc::clone(&stats.underruns);
+        let err_fn = move |err: cpal::StreamError| {
+            underruns.fetch_add(1, Ordering::Relaxed);
+            eprintln!("Erreur du flux audio de sortie: {err}");
+        };
 
         macro_rules! build {
             ($sample:ty, $convert:expr) => {{
@@ -933,6 +1030,7 @@ impl SynthAudio {
                 buffer_frames,
             },
             fixed_buffer,
+            stats,
         })
     }
 
@@ -1000,6 +1098,41 @@ mod fx_tests {
             .map(|path| path.to_string())
     }
 
+    /// Le nombre de voix actives doit être publié vers l'interface depuis le
+    /// callback de rendu (source du diagnostic de charge).
+    #[test]
+    fn active_voice_count_is_published() {
+        let _guard = AUDIO_TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(sf) = test_soundfont() else {
+            eprintln!("aucun SoundFont de test, test ignoré");
+            return;
+        };
+        let fx = SynthFxOptions::default();
+        let fluid = create_fluid(&[sf], 0, 48_000, &fx, EngineOptions::default())
+            .expect("création du moteur FluidSynth");
+        let mut player = Player::new(fluid, 48_000, DEFAULT_GAIN, fx);
+        let stats = StreamStats::default();
+        player.set_stats(stats.clone());
+
+        player.apply(AudioCommand::MidiNoteOn {
+            channel: 0,
+            note: 60,
+            velocity: 100,
+        });
+        let mut left = vec![0i16; 128];
+        let mut right = vec![0i16; 128];
+        for _ in 0..20 {
+            player.render(128, &mut left, &mut right);
+        }
+
+        assert!(
+            stats.active_voices.load(Ordering::Relaxed) >= 1,
+            "une note tenue doit compter au moins une voix active"
+        );
+        assert!(stats.peak_voices.load(Ordering::Relaxed) >= 1);
+        assert_eq!(stats.underruns.load(Ordering::Relaxed), 0, "aucun underrun sans erreur du pilote");
+    }
+
     /// Le flux audio doit réellement prendre la fréquence et le tampon
     /// demandés (sans quoi l'option ne sert à rien). Ignoré si la machine
     /// n'a aucune sortie audio.
@@ -1021,6 +1154,7 @@ mod fx_tests {
             DEFAULT_GAIN,
             &SynthFxOptions::default(),
             requested,
+            EngineOptions::default(),
         ) {
             Ok(audio) => {
                 eprintln!("sortie obtenue : {} (tampon fixe : {})", audio.describe(), audio.fixed_buffer);
@@ -1121,7 +1255,8 @@ mod fx_tests {
             polyphony: 128,
             ..SynthFxOptions::default()
         };
-        let fluid = create_fluid(&[sf], 0, 48_000, &fx).expect("création du moteur FluidSynth");
+        let fluid = create_fluid(&[sf], 0, 48_000, &fx, EngineOptions::default())
+            .expect("création du moteur FluidSynth");
         let mut player = Player::new(fluid, 48_000, DEFAULT_GAIN, fx);
         unsafe {
             let s = player.fluid.synth;

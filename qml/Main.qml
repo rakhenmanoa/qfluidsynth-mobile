@@ -63,6 +63,16 @@ ApplicationWindow {
     readonly property var fxPresets: {
         try { var p = JSON.parse(controller.fx_presets_json || "[]"); return p instanceof Array ? p : [] } catch (e) { return [] }
     }
+    readonly property var customPresets: {
+        try { var p = JSON.parse(controller.custom_presets_json || "[]"); return p instanceof Array ? p : [] } catch (e) { return [] }
+    }
+    readonly property var interpLabels: ["Aucune", "Linéaire", "4e ordre", "7e ordre"]
+    readonly property var interpValues: [0, 1, 4, 7]
+
+    function interpIndex(method) {
+        var index = interpValues.indexOf(method)
+        return index < 0 ? 2 : index
+    }
 
     function indexOfProgram(program) {
         for (var i = 0; i < instruments.length; ++i) {
@@ -87,6 +97,14 @@ ApplicationWindow {
 
     MidiController {
         id: controller
+    }
+
+    // Rafraîchit les compteurs (voix actives, underruns) sans bloquer l'audio.
+    Timer {
+        interval: 800
+        running: root.visible
+        repeat: true
+        onTriggered: controller.refresh_audio_stats()
     }
 
     Component.onCompleted: {
@@ -784,6 +802,87 @@ ApplicationWindow {
                                     }
                                 }
                             }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                height: 1
+                                color: root.border
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Vos propres presets : enregistrez le réglage courant sous un nom, il est conservé d'une session à l'autre."
+                                color: root.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                TextField {
+                                    id: presetNameField
+                                    Layout.fillWidth: true
+                                    placeholderText: "Nom du preset"
+                                    color: root.text
+                                    placeholderTextColor: root.muted
+                                    font.pixelSize: 13
+                                    selectByMouse: true
+                                    leftPadding: 12
+                                    rightPadding: 12
+                                    background: Rectangle {
+                                        implicitHeight: 42
+                                        radius: 12
+                                        color: root.field
+                                        border.width: 1
+                                        border.color: parent.activeFocus ? root.accent : root.border
+                                    }
+                                }
+                                ActionButton {
+                                    text: "Enregistrer"
+                                    compact: true
+                                    onClicked: {
+                                        controller.save_custom_preset(presetNameField.text)
+                                        presetNameField.text = ""
+                                    }
+                                }
+                            }
+
+                            Text {
+                                visible: root.customPresets.length === 0
+                                Layout.fillWidth: true
+                                text: "Aucun preset personnel enregistré."
+                                color: root.muted
+                                font.pixelSize: 12
+                            }
+
+                            Repeater {
+                                model: root.customPresets
+                                RowLayout {
+                                    required property var modelData
+                                    required property int index
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: modelData.name
+                                        color: root.text
+                                        font.pixelSize: 13
+                                        elide: Text.ElideRight
+                                    }
+                                    ActionButton {
+                                        text: "Appliquer"
+                                        compact: true
+                                        onClicked: controller.apply_custom_preset(index)
+                                    }
+                                    ActionButton {
+                                        text: "×"
+                                        compact: true
+                                        danger: true
+                                        onClicked: controller.delete_custom_preset(index)
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -863,6 +962,46 @@ ApplicationWindow {
                                 wrapMode: Text.WordWrap
                             }
                             FxSliderRow { label: "Polyphonie"; from: 1; to: 1024; stepSize: 1; snapMode: Slider.SnapAlways; value: controller.polyphony; decimals: 0; onSlid: function (v) { controller.polyphony = Math.round(v); controller.apply_fx_options() } }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+                                FieldLabel { text: "Interpolation"; Layout.preferredWidth: 118 }
+                                StyledCombo {
+                                    Layout.fillWidth: true
+                                    model: root.interpLabels
+                                    currentIndex: root.interpIndex(controller.interp_method)
+                                    onActivated: controller.apply_interp_method(root.interpValues[currentIndex])
+                                }
+                            }
+
+                            FxSliderRow { label: "Threads FluidSynth"; from: 1; to: 16; stepSize: 1; snapMode: Slider.SnapAlways; value: controller.cpu_cores; decimals: 0; onSlid: function (v) { controller.apply_cpu_cores(Math.round(v)) } }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                height: 1
+                                color: root.border
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Voix actives : " + controller.active_voices
+                                      + " (pic " + controller.peak_voices + " sur " + controller.polyphony + ")"
+                                      + " · défauts de tampon : " + controller.underruns
+                                color: controller.underruns > 0 ? root.warning : root.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: controller.underruns > 0
+                                    ? "Le pilote signale des défauts de tampon : augmentez la taille de tampon dans l'onglet Clavier MIDI, ou réduisez la polyphonie / les effets."
+                                    : "Aucun défaut de tampon signalé. Si le son craque quand même, augmentez le tampon."
+                                color: controller.underruns > 0 ? root.warning : root.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
                             RowLayout {
                                 Layout.fillWidth: true
                                 spacing: 10
