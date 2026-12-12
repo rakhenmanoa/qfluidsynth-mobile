@@ -34,6 +34,8 @@ pub mod qobject {
         #[qproperty(i32, chorus_type)]
         #[qproperty(i32, polyphony)]
         #[qproperty(QString, fx_presets_json)]
+        #[qproperty(i32, sample_rate)]
+        #[qproperty(i32, buffer_frames)]
         type MidiController = super::MidiControllerRust;
 
         #[qinvokable]
@@ -81,6 +83,15 @@ pub mod qobject {
         #[qinvokable]
         fn apply_fx_preset(self: Pin<&mut MidiController>, index: i32);
 
+        #[qinvokable]
+        fn flush_settings(self: Pin<&mut MidiController>);
+
+        #[qinvokable]
+        fn apply_sample_rate(self: Pin<&mut MidiController>, hz: i32);
+
+        #[qinvokable]
+        fn apply_buffer_frames(self: Pin<&mut MidiController>, frames: i32);
+
     }
 
     impl cxx_qt::Threading for MidiController {}
@@ -91,14 +102,12 @@ use crate::audio::{
 };
 use crate::storage::Settings;
 use alsa;
-use cxx_qt::{CxxQtType, Threading};
+use cxx_qt::CxxQtType;
 use cxx_qt_lib::QString;
 use ringbuf::traits::Producer;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
+use std::sync::Arc;
 
 /// Instruments General MIDI proposés dans l'interface (programme 0–127).
 pub const INSTRUMENTS: &[(&str, u8)] = &[
@@ -182,6 +191,8 @@ pub struct MidiControllerRust {
     chorus_type: i32,
     polyphony: i32,
     fx_presets_json: QString,
+    sample_rate: i32,
+    buffer_frames: i32,
 
     settings: Settings,
     audio: Option<SynthAudio>,
@@ -227,6 +238,8 @@ impl Default for MidiControllerRust {
             chorus_type: config.settings.fx.chorus_type,
             polyphony: config.settings.fx.polyphony,
             fx_presets_json: QString::from(&fx_presets_json()),
+            sample_rate: config.settings.sample_rate as i32,
+            buffer_frames: config.settings.buffer_frames as i32,
             settings: config.settings,
             audio: None,
             midi_stop: None,
@@ -237,15 +250,25 @@ impl Default for MidiControllerRust {
 }
 
 impl MidiControllerRust {
+    /// Crée le moteur audio seulement s'il n'existe pas encore.
+    /// Reconstruire à chaque appel rechargeait tous les SoundFonts et
+    /// coupait la sortie à chaque aperçu ou sélection de clavier.
+    /// Les appelants qui ont réellement besoin d'un moteur neuf mettent
+    /// d'abord `self.audio = None`.
     fn ensure_audio(&mut self) -> Result<(), String> {
-        // Rebuild if needed.
-        self.audio = None;
+        if self.audio.is_some() {
+            return Ok(());
+        }
         let audio = SynthAudio::new(
             &self.settings.soundfonts,
             self.settings.active_soundfont,
             &self.settings.output_device,
             self.settings.gain,
             &self.settings.fx,
+            crate::audio::AudioConfig {
+                sample_rate: self.settings.sample_rate,
+                buffer_frames: self.settings.buffer_frames,
+            },
         )?;
         self.audio = Some(audio);
         Ok(())
@@ -328,6 +351,74 @@ impl qobject::MidiController {
         if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
             audio.set_gain(gain);
         }
+        // Pas d'écriture disque ici : le curseur appelle apply_gain_value à
+        // chaque pixel déplacé. La sauvegarde se fait au relâchement, via
+        // flush_settings().
+    }
+
+    pub fn apply_sample_rate(mut self: Pin<&mut Self>, hz: i32) {
+        let hz = (hz.max(0) as u32).clamp(
+            crate::audio::MIN_SAMPLE_RATE,
+            crate::audio::MAX_SAMPLE_RATE,
+        );
+        self.as_mut().rust_mut().settings.sample_rate = hz;
+        self.as_mut().set_sample_rate(hz as i32);
+        self.as_mut().rebuild_audio("fréquence d'échantillonnage");
+    }
+
+    pub fn apply_buffer_frames(mut self: Pin<&mut Self>, frames: i32) {
+        let frames = (frames.max(0) as u32).clamp(
+            crate::audio::MIN_BUFFER_FRAMES,
+            crate::audio::MAX_BUFFER_FRAMES,
+        );
+        self.as_mut().rust_mut().settings.buffer_frames = frames;
+        self.as_mut().set_buffer_frames(frames as i32);
+        self.as_mut().rebuild_audio("taille de tampon");
+    }
+
+    /// Recrée le flux audio après un changement de fréquence ou de tampon,
+    /// puis affiche la configuration réellement obtenue.
+    fn rebuild_audio(mut self: Pin<&mut Self>, subject: &str) {
+        // PipeWire doit connaître la nouvelle latence avant l'ouverture du
+        // flux, sinon il conserve son quantum précédent.
+        crate::audio::sync_pipewire_latency(crate::audio::AudioConfig {
+            sample_rate: self.rust().settings.sample_rate,
+            buffer_frames: self.rust().settings.buffer_frames,
+        });
+        self.as_mut().rust_mut().audio = None;
+        match self.as_mut().rust_mut().ensure_audio() {
+            Ok(()) => {
+                let actual = self.rust().audio.as_ref().map(|audio| audio.config);
+                let described = self
+                    .rust()
+                    .audio
+                    .as_ref()
+                    .map(|audio| audio.describe())
+                    .unwrap_or_default();
+                // Le pilote peut imposer une autre fréquence ou tailler le
+                // tampon dans sa plage : l'interface montre alors la valeur
+                // réellement obtenue, pas la demande initiale.
+                if let Some(actual) = actual {
+                    let settings = &mut self.as_mut().rust_mut().settings;
+                    settings.sample_rate = actual.sample_rate;
+                    settings.buffer_frames = actual.buffer_frames;
+                }
+                self.as_mut().set_sample_rate(actual.map(|a| a.sample_rate).unwrap_or(0) as i32);
+                self.as_mut()
+                    .set_buffer_frames(actual.map(|a| a.buffer_frames).unwrap_or(0) as i32);
+                self.as_mut().set_status_text(QString::from(&format!(
+                    "{subject} appliquée : {described}."
+                )));
+            }
+            Err(err) => self.as_mut().set_status_text(QString::from(&err)),
+        }
+        self.as_mut().persist();
+    }
+
+    /// Écrit les réglages courants sur disque. Appelé au relâchement des
+    /// curseurs (plutôt qu'à chaque mouvement) et après les actions
+    /// ponctuelles.
+    pub fn flush_settings(mut self: Pin<&mut Self>) {
         self.as_mut().persist();
     }
 
@@ -339,7 +430,7 @@ impl qobject::MidiController {
             return;
         }
         {
-            let mut settings = &mut self.as_mut().rust_mut().settings;
+            let settings = &mut self.as_mut().rust_mut().settings;
             if !settings.soundfonts.contains(&cleaned) {
                 settings.soundfonts.push(cleaned.clone());
             }
@@ -359,7 +450,6 @@ impl qobject::MidiController {
 
     pub fn remove_soundfont(mut self: Pin<&mut Self>, index: i32) {
         let index = index as usize;
-        let mut do_rebuild = false;
         {
             let settings = &mut self.as_mut().rust_mut().settings;
             if settings.soundfonts.len() <= 1 { return; }
@@ -369,14 +459,11 @@ impl qobject::MidiController {
                 settings.active_soundfont = settings.soundfonts.len() - 1;
             }
             settings.soundfont = settings.soundfonts[settings.active_soundfont].clone();
-            do_rebuild = true;
         }
-        if do_rebuild {
-            self.as_mut().rust_mut().audio = None;
-            let _ = self.as_mut().rust_mut().ensure_audio();
-            self.as_mut().persist();
-            self.as_mut().refresh_devices();
-        }
+        self.as_mut().rust_mut().audio = None;
+        let _ = self.as_mut().rust_mut().ensure_audio();
+        self.as_mut().persist();
+        self.as_mut().refresh_devices();
     }
 
     pub fn apply_active_soundfont(mut self: Pin<&mut Self>, index: i32) {
@@ -454,7 +541,7 @@ impl qobject::MidiController {
                     let src_port: i32 = parts[1].parse().unwrap_or(-1);
                     if src_client < 0 || src_port < 0 { return; }
 
-                    let mut ps = match alsa::seq::PortSubscribe::empty() {
+                    let ps = match alsa::seq::PortSubscribe::empty() {
                         Ok(p) => p,
                         Err(_) => return,
                     };
@@ -596,7 +683,7 @@ impl qobject::MidiController {
         if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
             audio.set_fx_options(fx);
         }
-        self.as_mut().persist();
+        // Sauvegarde différée au relâchement du curseur (flush_settings).
     }
 
     pub fn apply_fx_preset(mut self: Pin<&mut Self>, index: i32) {
@@ -625,8 +712,10 @@ impl qobject::MidiController {
         self.as_mut().set_chorus_depth(fx.chorus_depth as f32);
         self.as_mut().set_chorus_type(fx.chorus_type);
         self.as_mut().set_polyphony(fx.polyphony);
-        // Réutilise le chemin unique d'application + sauvegarde.
+        // Réutilise le chemin unique d'application, puis sauvegarde tout de
+        // suite : un préréglage est une action ponctuelle, pas un glissement.
         self.as_mut().apply_fx_options();
+        self.as_mut().persist();
         self.as_mut().set_status_text(QString::from(&format!(
             "Préréglage « {name} » appliqué."
         )));

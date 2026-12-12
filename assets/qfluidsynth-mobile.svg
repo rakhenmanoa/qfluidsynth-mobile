@@ -1,44 +1,36 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <defs>
-    <linearGradient id="accent" x1="0" y1="0" x2="0" y2="1">
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#5eead4"/>
       <stop offset="1" stop-color="#22d3ee"/>
     </linearGradient>
+    <linearGradient id="wave" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset="1" stop-color="#7dd3fc"/>
+    </linearGradient>
   </defs>
 
-  <rect x="2" y="2" width="60" height="60" rx="16" fill="#0b0e14" stroke="#26303f" stroke-width="1.5"/>
+  <!-- Tuile lumineuse : l'icône se distingue sur fond clair comme sombre -->
+  <rect x="2" y="2" width="60" height="60" rx="17" fill="url(#tile)"/>
 
-  <!-- Faders : rail, niveau rempli, curseur (façon table de mixage) -->
-  <g>
-    <rect x="16.5" y="8.5" width="3" height="19" rx="1.5" fill="#26303f"/>
-    <rect x="16.5" y="15.6" width="3" height="11.9" rx="1.5" fill="url(#accent)"/>
-    <rect x="13.2" y="13.2" width="9.6" height="4.8" rx="2.4" fill="#eef3fb"/>
+  <!-- Panneau de l'appareil -->
+  <rect x="8" y="9" width="48" height="46" rx="10" fill="#0b0e14"/>
 
-    <rect x="30.5" y="8.5" width="3" height="19" rx="1.5" fill="#26303f"/>
-    <rect x="30.5" y="21.6" width="3" height="5.9" rx="1.5" fill="url(#accent)"/>
-    <rect x="27.2" y="19.2" width="9.6" height="4.8" rx="2.4" fill="#eef3fb"/>
+  <!-- Onde sonore du synthétiseur -->
+  <path d="M14 24 q4.5 -8.5 9 0 t9 0 t9 0 t9 0"
+        fill="none" stroke="url(#wave)" stroke-width="2.6"
+        stroke-linecap="round" stroke-linejoin="round"/>
 
-    <rect x="44.5" y="8.5" width="3" height="19" rx="1.5" fill="#26303f"/>
-    <rect x="44.5" y="11.6" width="3" height="15.9" rx="1.5" fill="url(#accent)"/>
-    <rect x="41.2" y="9.2" width="9.6" height="4.8" rx="2.4" fill="#eef3fb"/>
+  <!-- Clavier MIDI -->
+  <rect x="14" y="34" width="36" height="13" rx="3" fill="#eef3fb"/>
+  <g stroke="#0b0e14" stroke-width="1" stroke-linecap="round">
+    <path d="M20 34v13M26 34v13M32 34v13M38 34v13M44 34v13"/>
   </g>
-
-  <!-- MIDI keyboard -->
-  <rect x="5" y="33" width="54" height="25" rx="5.5" fill="#141a24" stroke="#26303f" stroke-width="1.2"/>
-  <rect x="9" y="40" width="46" height="14" rx="2" fill="#eef3fb"/>
-
-  <!-- White keys separators (7 keys) -->
-  <g stroke="#0b0e14" stroke-width="1.1">
-    <path d="M15.6 40v14M22.1 40v14M28.7 40v14M35.3 40v14M41.9 40v14M48.4 40v14"/>
-  </g>
-
-  <!-- Black keys: 2-3-2 pattern -->
   <g fill="#0b0e14">
-    <rect x="13.5" y="40" width="4.2" height="8.6" rx="1.1"/>
-    <rect x="20.1" y="40" width="4.2" height="8.6" rx="1.1"/>
-    <rect x="33.2" y="40" width="4.2" height="8.6" rx="1.1"/>
-    <rect x="39.8" y="40" width="4.2" height="8.6" rx="1.1"/>
-    <rect x="46.4" y="40" width="4.2" height="8.6" rx="1.1"/>
+    <rect x="18.2" y="34" width="3.6" height="8" rx="1"/>
+    <rect x="24.2" y="34" width="3.6" height="8" rx="1"/>
+    <rect x="36.2" y="34" width="3.6" height="8" rx="1"/>
+    <rect x="42.2" y="34" width="3.6" height="8" rx="1"/>
   </g>
 </svg>

@@ -39,6 +39,20 @@ pub struct Settings {
     /// Options FluidSynth temps réel (onglet « FluidSynth »).
     #[serde(default)]
     pub fx: crate::audio::SynthFxOptions,
+    /// Fréquence d'échantillonnage de la sortie audio.
+    #[serde(default = "default_sample_rate")]
+    pub sample_rate: u32,
+    /// Taille du tampon audio en échantillons (latence).
+    #[serde(default = "default_buffer_frames")]
+    pub buffer_frames: u32,
+}
+
+fn default_sample_rate() -> u32 {
+    crate::audio::DEFAULT_SAMPLE_RATE
+}
+
+fn default_buffer_frames() -> u32 {
+    crate::audio::DEFAULT_BUFFER_FRAMES
 }
 
 fn default_gain() -> f32 {
@@ -67,6 +81,8 @@ impl Default for Settings {
             local_control: false,
             program: 0,
             fx: crate::audio::SynthFxOptions::default(),
+            sample_rate: crate::audio::DEFAULT_SAMPLE_RATE,
+            buffer_frames: crate::audio::DEFAULT_BUFFER_FRAMES,
         }
     }
 }
@@ -111,9 +127,12 @@ pub fn load_from(path: &Path) -> ConfigFile {
         config.settings.soundfonts = vec![config.settings.soundfont.clone()];
         config.settings.active_soundfont = 0;
     }
-    if config.settings.gain == 0.0 {
+    // 0.0 est une valeur légitime (silence) : seule une valeur absurde
+    // (négative, NaN, infinie) retombe sur le défaut.
+    if !config.settings.gain.is_finite() || config.settings.gain < 0.0 {
         config.settings.gain = crate::audio::DEFAULT_GAIN;
     }
+    config.settings.gain = config.settings.gain.min(crate::audio::MAX_GAIN);
     if config.settings.soundfont.is_empty() {
         if let Some(first) = config.settings.soundfonts.first() {
             config.settings.soundfont = first.clone();
@@ -122,6 +141,13 @@ pub fn load_from(path: &Path) -> ConfigFile {
     // Bornes FluidSynth : une ancienne valeur hors plage ou NaN venant
     // d'un fichier retouché à la main ne doit pas casser le synthé.
     config.settings.fx = config.settings.fx.clamped();
+    let audio = crate::audio::AudioConfig {
+        sample_rate: config.settings.sample_rate,
+        buffer_frames: config.settings.buffer_frames,
+    }
+    .clamped();
+    config.settings.sample_rate = audio.sample_rate;
+    config.settings.buffer_frames = audio.buffer_frames;
     config
 }
 
@@ -222,6 +248,38 @@ mod tests {
         assert!(!loaded.settings.local_control);
         assert_eq!(loaded.settings.program, 11);
         assert!((loaded.settings.gain - 1.5).abs() < f32::EPSILON);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn audio_config_defaults_and_bounds() {
+        let path = temp_path("audio-cfg");
+        std::fs::write(&path, r#"{"settings":{"program":3}}"#).unwrap();
+        let defaults = load_from(&path);
+        assert_eq!(defaults.settings.sample_rate, 48_000);
+        assert_eq!(defaults.settings.buffer_frames, 128);
+
+        std::fs::write(&path, r#"{"settings":{"sample_rate":5,"buffer_frames":999999}}"#).unwrap();
+        let clamped = load_from(&path);
+        assert_eq!(clamped.settings.sample_rate, crate::audio::MIN_SAMPLE_RATE);
+        assert_eq!(clamped.settings.buffer_frames, crate::audio::MAX_BUFFER_FRAMES);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn keeps_a_zero_gain_and_rejects_absurd_values() {
+        let path = temp_path("gain-zero");
+        std::fs::write(&path, r#"{"settings":{"gain":0.0}}"#).unwrap();
+        let muted = load_from(&path);
+        assert!(muted.settings.gain.abs() < f32::EPSILON, "le silence doit être conservé");
+
+        std::fs::write(&path, r#"{"settings":{"gain":-3.5}}"#).unwrap();
+        let fixed = load_from(&path);
+        assert!((fixed.settings.gain - crate::audio::DEFAULT_GAIN).abs() < f32::EPSILON);
+
+        std::fs::write(&path, r#"{"settings":{"gain":999.0}}"#).unwrap();
+        let capped = load_from(&path);
+        assert!((capped.settings.gain - crate::audio::MAX_GAIN).abs() < f32::EPSILON);
         let _ = std::fs::remove_file(path);
     }
 

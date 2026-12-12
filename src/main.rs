@@ -6,12 +6,21 @@ mod storage;
 use cxx_qt_lib::{QQmlApplicationEngine, QUrl};
 
 fn main() {
-    // Latence PipeWire basse par défaut (comme `PIPEWIRE_LATENCY=128/48000
-    // pw-jack fluidsynth ...`). Posée AVANT toute ouverture ALSA/CPAL pour
-    // que le plugin PipeWire hérite de la même valeur. Une valeur explicite
-    // de l'environnement de l'utilisateur n'est jamais écrasée.
+    // Latence PipeWire (comme `PIPEWIRE_LATENCY=128/48000 pw-jack
+    // fluidsynth ...`), alignée sur la fréquence et le tampon choisis dans
+    // l'application. Posée AVANT toute ouverture ALSA/CPAL pour que le
+    // plugin PipeWire hérite de la même valeur ; une valeur explicite de
+    // l'environnement de l'utilisateur n'est jamais écrasée.
     if std::env::var_os("PIPEWIRE_LATENCY").is_none() {
-        std::env::set_var("PIPEWIRE_LATENCY", "128/48000");
+        let settings = storage::load().settings;
+        // L'application prend possession de la variable : elle la
+        // réajustera ensuite, sans écraser une valeur de l'utilisateur.
+        audio::PIPEWIRE_LATENCY_OWNS_ENV
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        audio::sync_pipewire_latency(audio::AudioConfig {
+            sample_rate: settings.sample_rate,
+            buffer_frames: settings.buffer_frames,
+        });
     }
     app::create("qfluidsynth-mobile");
 

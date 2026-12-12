@@ -7,7 +7,45 @@ use std::io::Write as _;
 
 pub const DEFAULT_GAIN: f32 = 5.0;
 pub const MAX_GAIN: f32 = 10.0;
-pub const PREFERRED_SAMPLE_RATE: u32 = 48_000;
+
+/// Fréquence d'échantillonnage et tampon par défaut : 128 trames à
+/// 48 kHz, soit ~2,7 ms de latence de sortie (comme `PIPEWIRE_LATENCY=128/48000`).
+pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+pub const DEFAULT_BUFFER_FRAMES: u32 = 128;
+pub const MIN_SAMPLE_RATE: u32 = 8_000;
+pub const MAX_SAMPLE_RATE: u32 = 192_000;
+pub const MIN_BUFFER_FRAMES: u32 = 16;
+pub const MAX_BUFFER_FRAMES: u32 = 4_096;
+
+/// Configuration de la sortie audio choisie par l'utilisateur.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioConfig {
+    pub sample_rate: u32,
+    pub buffer_frames: u32,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            buffer_frames: DEFAULT_BUFFER_FRAMES,
+        }
+    }
+}
+
+impl AudioConfig {
+    pub fn clamped(self) -> Self {
+        Self {
+            sample_rate: self.sample_rate.clamp(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE),
+            buffer_frames: self.buffer_frames.clamp(MIN_BUFFER_FRAMES, MAX_BUFFER_FRAMES),
+        }
+    }
+
+    /// Latence de sortie en millisecondes (une seule période de tampon).
+    pub fn latency_ms(self) -> f32 {
+        self.buffer_frames as f32 * 1000.0 / self.sample_rate.max(1) as f32
+    }
+}
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
@@ -204,11 +242,17 @@ extern "C" {
     fn fluid_synth_set_chorus_group_depth(synth: *mut FluidSynth, fx_group: c_int, depth: c_double) -> c_int;
     fn fluid_synth_set_chorus_group_type(synth: *mut FluidSynth, fx_group: c_int, ty: c_int) -> c_int;
     fn fluid_synth_set_polyphony(synth: *mut FluidSynth, polyphony: c_int) -> c_int;
+    fn fluid_synth_write_s16(synth: *mut FluidSynth, len: c_int, lout: *mut c_void, loff: c_int, lincr: c_int, rout: *mut c_void, roff: c_int, rincr: c_int) -> c_int;
+}
+
+/// Getions utilisées uniquement pour vérifier, en test, que les réglages
+/// atteignent réellement le moteur FluidSynth.
+#[cfg(test)]
+extern "C" {
     fn fluid_synth_get_reverb_roomsize(synth: *mut FluidSynth) -> c_double;
     fn fluid_synth_get_chorus_nr(synth: *mut FluidSynth) -> c_int;
     fn fluid_synth_get_chorus_type(synth: *mut FluidSynth) -> c_int;
     fn fluid_synth_get_polyphony(synth: *mut FluidSynth) -> c_int;
-    fn fluid_synth_write_s16(synth: *mut FluidSynth, len: c_int, lout: *mut c_void, loff: c_int, lincr: c_int, rout: *mut c_void, roff: c_int, rincr: c_int) -> c_int;
 }
 
 struct Fluid {
@@ -319,7 +363,7 @@ pub fn validate_soundfont(path: &str) -> Result<(), String> {
 
 pub fn list_output_devices() -> Vec<String> {
     let host = cpal::default_host();
-    host.output_devices().map(|mut it| it.map(|d| d.name().unwrap_or_default()).collect()).unwrap_or_default()
+    host.output_devices().map(|it| it.map(|d| d.name().unwrap_or_default()).collect()).unwrap_or_default()
 }
 
 pub fn list_midi_inputs() -> Vec<(String, String)> {
@@ -403,7 +447,7 @@ fn validate_hw_port(hw: &str) -> Result<(), String> {
 
 fn send_via_rawmidi(hw: &str, bytes: &[u8; 3]) -> Result<(), String> {
     let name = format!("hw:{hw}");
-    let mut raw = alsa::rawmidi::Rawmidi::new(&name, alsa::Direction::Playback, false).map_err(|e| format!("Impossible d'ouvrir {name} : {e}"))?;
+    let raw = alsa::rawmidi::Rawmidi::new(&name, alsa::Direction::Playback, false).map_err(|e| format!("Impossible d'ouvrir {name} : {e}"))?;
     raw.io().write_all(bytes).map_err(|e| format!("Écriture RawMIDI vers {name} impossible : {e}"))?;
     raw.drain().map_err(|e| format!("Vidange RawMIDI {name} impossible : {e}"))?;
     Ok(())
@@ -473,7 +517,7 @@ fn send_cc122_via_seq(client: i32, port: i32, value: u8) -> Result<(), String> {
     let _ = seq.set_client_name(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile\0").unwrap());
     let our_port = seq.create_simple_port(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile out\0").unwrap(), alsa::seq::PortCap::READ | alsa::seq::PortCap::SUBS_READ, alsa::seq::PortType::MIDI_GENERIC).map_err(|e| format!("Impossible de créer le port de sortie : {e}"))?;
     let our_client = seq.client_id().map_err(|e| format!("Client ALSA inconnu : {e}"))?;
-    let mut ps = alsa::seq::PortSubscribe::empty().map_err(|e| format!("Abonnement ALSA impossible : {e}"))?;
+    let ps = alsa::seq::PortSubscribe::empty().map_err(|e| format!("Abonnement ALSA impossible : {e}"))?;
     ps.set_sender(alsa::seq::Addr { client: our_client, port: our_port });
     ps.set_dest(alsa::seq::Addr { client, port });
     seq.subscribe_port(&ps).map_err(|e| format!("Abonnement vers {client}:{port} refusé : {e}"))?;
@@ -496,6 +540,9 @@ pub fn describe_yamaha_port() -> String {
 struct Player {
     fluid: Fluid,
     channel_program: [u8; 16],
+    /// Dernier programme réellement sélectionné par canal (`None` = à
+    /// resélectionner, après un changement de SoundFont).
+    selected_program: [Option<u8>; 16],
     active_sfont: usize,
     gain: f32,
     fx: SynthFxOptions,
@@ -516,6 +563,7 @@ impl Player {
         Self {
             fluid,
             channel_program: [0; 16],
+            selected_program: [None; 16],
             active_sfont: active,
             gain,
             fx: fx.clamped(),
@@ -536,12 +584,20 @@ impl Player {
         (self.sample_rate as f32 * NOTE_SECONDS).round().max(1.0) as u32
     }
 
-    fn select_program(&self, channel: u8, program: u8) {
+    /// Sélectionne le programme du canal, sans refaire l'appel FluidSynth
+    /// quand il est déjà en place : sans ce garde-fou, chaque note jouée
+    /// relançait une recherche de preset dans le callback audio.
+    fn select_program(&mut self, channel: u8, program: u8) {
+        let channel_index = channel as usize;
+        if self.selected_program[channel_index] == Some(program) {
+            return;
+        }
         let sfont = self.fluid.sfont_ids.get(self.active_sfont).copied().unwrap_or(-1);
         if sfont < 0 { return; }
         unsafe {
             fluid_synth_program_select(self.fluid.synth, channel as c_int, sfont, 0, program as c_int);
         }
+        self.selected_program[channel_index] = Some(program);
     }
 
     fn apply_gain(&self) {
@@ -602,7 +658,8 @@ impl Player {
                 if velocity == 0 {
                     unsafe { fluid_synth_noteoff(self.fluid.synth, channel as c_int, note as c_int); }
                 } else {
-                    self.select_program(channel, self.channel_program[channel as usize]);
+                    let program = self.channel_program[channel as usize];
+                    self.select_program(channel, program);
                     unsafe { fluid_synth_noteon(self.fluid.synth, channel as c_int, note as c_int, velocity as c_int); }
                 }
             }
@@ -613,6 +670,7 @@ impl Player {
                 self.channel_program[channel as usize] = program;
                 self.select_program(channel, program);
             }
+
             AudioCommand::MidiAllNotesOff => {
                 for ch in 0..16u8 {
                     unsafe { fluid_synth_all_sounds_off(self.fluid.synth, ch as c_int); }
@@ -622,6 +680,9 @@ impl Player {
                 if index < self.fluid.sfont_ids.len() && self.fluid.sfont_ids[index] >= 0 {
                     self.active_sfont = index;
                     self.fluid.active = index;
+                    // Nouveau SoundFont : les programmes doivent être
+                    // resélectionnés sur le nouveau fichier.
+                    self.selected_program = [None; 16];
                     for ch in 0..16u8 {
                         self.select_program(ch, self.channel_program[ch as usize]);
                     }
@@ -696,18 +757,39 @@ impl Player {
     }
 }
 
+/// Vrai si c'est l'application qui a posé `PIPEWIRE_LATENCY` (l'utilisateur
+/// ne l'avait pas fixée) : dans ce cas elle est réajustée quand on change la
+/// fréquence ou le tampon, sinon la valeur de l'utilisateur est respectée.
+pub static PIPEWIRE_LATENCY_OWNS_ENV: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Met à jour `PIPEWIRE_LATENCY` d'après la configuration audio, si
+/// l'application en est propriétaire.
+pub fn sync_pipewire_latency(config: AudioConfig) {
+    if !PIPEWIRE_LATENCY_OWNS_ENV.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let config = config.clamped();
+    std::env::set_var(
+        "PIPEWIRE_LATENCY",
+        format!("{}/{}", config.buffer_frames, config.sample_rate),
+    );
+}
+
 pub struct SynthAudio {
     _stream: Stream,
     pub producer: Arc<Mutex<HeapProd<AudioCommand>>>,
-    pub soundfonts: Vec<String>,
-    pub active: usize,
-    pub output_device: String,
-    pub gain: f32,
-    pub fx: SynthFxOptions,
+    /// Configuration réellement obtenue (le pilote peut en imposer une
+    /// autre).
+    pub config: AudioConfig,
+    /// `false` si le pilote a refusé un tampon fixe et qu'on a repris son
+    /// tampon par défaut (latence non garantie).
+    pub fixed_buffer: bool,
 }
 
 impl SynthAudio {
-    pub fn new(soundfonts: &[String], active: usize, output_device: &str, gain: f32, fx: &SynthFxOptions) -> Result<Self, String> {
+    pub fn new(soundfonts: &[String], active: usize, output_device: &str, gain: f32, fx: &SynthFxOptions, audio: AudioConfig) -> Result<Self, String> {
+        let requested = audio.clamped();
         let host = cpal::default_host();
         let device = if output_device.is_empty() {
             host.default_output_device().ok_or_else(|| "Aucun haut-parleur détecté".to_string())?
@@ -719,17 +801,77 @@ impl SynthAudio {
         let supported = device.default_output_config().map_err(|e| format!("Configuration audio indisponible: {e}"))?;
         let sample_format = supported.sample_format();
         let mut config: StreamConfig = supported.into();
-        // 48000 Hz prefered (like -r 48000) when the device range allows it.
-        if (8000..=192_000).contains(&PREFERRED_SAMPLE_RATE) { config.sample_rate.0 = PREFERRED_SAMPLE_RATE; }
-        let channels = config.channels.max(1) as usize;
-        let sample_rate = config.sample_rate.0.max(8_000);
+
+        // Fréquence demandée : on retient une plage de configuration qui
+        // l'accepte réellement, sinon la plus proche proposée par le
+        // périphérique (toutes les cartes n'acceptent pas 44,1 kHz).
+        let mut chosen: Option<StreamConfig> = None;
+        let mut exact: Option<StreamConfig> = None;
+        let mut buffer_range: Option<(u32, u32)> = None;
+        if let Ok(ranges) = device.supported_output_configs() {
+            for range in ranges {
+                if range.sample_format() != sample_format {
+                    continue;
+                }
+                let (min_rate, max_rate) = (range.min_sample_rate().0, range.max_sample_rate().0);
+                if max_rate == 0 {
+                    continue;
+                }
+                // La plage de tampons doit être lue avant `with_sample_rate`,
+                // qui consomme la plage.
+                let range_buffer = match range.buffer_size() {
+                    cpal::SupportedBufferSize::Range { min, max } => Some((*min, *max)),
+                    cpal::SupportedBufferSize::Unknown => None,
+                };
+                let rate = requested.sample_rate.clamp(min_rate, max_rate);
+                let candidate = range.with_sample_rate(cpal::SampleRate(rate)).config();
+                if rate == requested.sample_rate {
+                    exact = Some(candidate.clone());
+                    buffer_range = range_buffer;
+                    break;
+                }
+                if chosen.is_none() {
+                    chosen = Some(candidate);
+                }
+            }
+        }
+        if let Some(exact) = exact {
+            config = exact;
+        } else if let Some(closest) = chosen {
+            config = closest;
+            if buffer_range.is_none() {
+                buffer_range = Some((
+                    crate::audio::MIN_BUFFER_FRAMES,
+                    crate::audio::MAX_BUFFER_FRAMES,
+                ));
+            }
+        }
+        let sample_rate = config.sample_rate.0;
+        config.channels = config.channels.max(1);
+        let channels = config.channels as usize;
+
+        // Tampon imposé : sans cela le pilote choisit souvent plusieurs
+        // dizaines de millisecondes de tampon, d'où la latence ressentie.
+        // Quand le périphérique publie sa plage, on impose la taille
+        // demandée ; s'il ne dit rien, on le laisse choisir (imposer une
+        // taille inconnue ferait échouer l'ouverture du flux).
+        let (buffer_frames, fixed_buffer) = match buffer_range {
+            Some((min, max)) => {
+                let frames = requested.buffer_frames.clamp(min, max);
+                config.buffer_size = cpal::BufferSize::Fixed(frames);
+                (frames, true)
+            }
+            None => {
+                config.buffer_size = cpal::BufferSize::Default;
+                (requested.buffer_frames, false)
+            }
+        };
 
         if !matches!(sample_format, SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16) {
             return Err(format!("Format audio non supporté: {sample_format:?}"));
         }
 
         let fluid = create_fluid(soundfonts, active, sample_rate, fx)?;
-        let active = fluid.active;
         let player = Player::new(fluid, sample_rate, gain, *fx);
         let rb = HeapRb::<AudioCommand>::new(512);
         let (producer, mut consumer) = rb.split();
@@ -786,12 +928,28 @@ impl SynthAudio {
         Ok(Self {
             _stream: stream,
             producer,
-            soundfonts: soundfonts.to_vec(),
-            active,
-            output_device: output_device.to_string(),
-            gain,
-            fx: fx.clamped(),
+            config: AudioConfig {
+                sample_rate,
+                buffer_frames,
+            },
+            fixed_buffer,
         })
+    }
+
+    /// Description lisible de la sortie réellement obtenue.
+    pub fn describe(&self) -> String {
+        let latency = self.config.latency_ms();
+        if self.fixed_buffer {
+            format!(
+                "{} Hz, tampon {} échantillons ({latency:.1} ms)",
+                self.config.sample_rate, self.config.buffer_frames
+            )
+        } else {
+            format!(
+                "{} Hz, tampon géré par le pilote ({} échantillons visés, {latency:.1} ms)",
+                self.config.sample_rate, self.config.buffer_frames
+            )
+        }
     }
 
     pub fn start_preview(&self, program: u8, seconds: f32) {
@@ -804,24 +962,9 @@ impl SynthAudio {
             let _ = p.try_push(AudioCommand::StopPreview);
         }
     }
-    pub fn midi_note_on(&self, channel: u8, note: u8, velocity: u8) {
-        if let Ok(mut p) = self.producer.lock() {
-            let _ = p.try_push(AudioCommand::MidiNoteOn { channel, note, velocity });
-        }
-    }
-    pub fn midi_note_off(&self, channel: u8, note: u8) {
-        if let Ok(mut p) = self.producer.lock() {
-            let _ = p.try_push(AudioCommand::MidiNoteOff { channel, note });
-        }
-    }
     pub fn midi_program_change(&self, channel: u8, program: u8) {
         if let Ok(mut p) = self.producer.lock() {
             let _ = p.try_push(AudioCommand::MidiProgramChange { channel, program });
-        }
-    }
-    pub fn midi_all_notes_off(&self) {
-        if let Ok(mut p) = self.producer.lock() {
-            let _ = p.try_push(AudioCommand::MidiAllNotesOff);
         }
     }
     pub fn set_active_soundfont(&self, index: usize) {
@@ -845,11 +988,84 @@ impl SynthAudio {
 mod fx_tests {
     use super::*;
 
+    /// Les tests qui initialisent un moteur audio doivent se succéder :
+    /// deux initialisations simultanées du pilote (PortAudio/ALSA) font
+    /// avorter le processus de test.
+    static AUDIO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn test_soundfont() -> Option<String> {
         crate::storage::DEFAULT_SOUNDFONTS
             .iter()
             .find(|path| Path::new(path).is_file())
             .map(|path| path.to_string())
+    }
+
+    /// Le flux audio doit réellement prendre la fréquence et le tampon
+    /// demandés (sans quoi l'option ne sert à rien). Ignoré si la machine
+    /// n'a aucune sortie audio.
+    #[test]
+    fn requested_audio_config_reaches_the_stream() {
+        let _guard = AUDIO_TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(sf) = test_soundfont() else {
+            eprintln!("aucun SoundFont de test, test ignoré");
+            return;
+        };
+        let requested = AudioConfig {
+            sample_rate: 44_100,
+            buffer_frames: 256,
+        };
+        match SynthAudio::new(
+            &[sf],
+            0,
+            "",
+            DEFAULT_GAIN,
+            &SynthFxOptions::default(),
+            requested,
+        ) {
+            Ok(audio) => {
+                eprintln!("sortie obtenue : {} (tampon fixe : {})", audio.describe(), audio.fixed_buffer);
+                assert_eq!(audio.config.sample_rate, requested.sample_rate);
+                assert_eq!(audio.config.buffer_frames, requested.buffer_frames);
+            }
+            Err(err) => eprintln!("aucune sortie audio disponible, test ignoré : {err}"),
+        }
+    }
+
+    /// `PIPEWIRE_LATENCY` doit suivre les réglages quand c'est l'application
+    /// qui l'a posée, et rester intacte quand l'utilisateur l'a définie.
+    #[test]
+    fn pipewire_latency_follows_our_config_only() {
+        let _guard = AUDIO_TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let config = AudioConfig {
+            sample_rate: 44_100,
+            buffer_frames: 256,
+        };
+
+        PIPEWIRE_LATENCY_OWNS_ENV.store(true, std::sync::atomic::Ordering::Relaxed);
+        sync_pipewire_latency(config);
+        assert_eq!(std::env::var("PIPEWIRE_LATENCY").unwrap(), "256/44100");
+
+        // Valeur fournie par l'utilisateur : jamais écrasée.
+        PIPEWIRE_LATENCY_OWNS_ENV.store(false, std::sync::atomic::Ordering::Relaxed);
+        std::env::set_var("PIPEWIRE_LATENCY", "1024/48000");
+        sync_pipewire_latency(AudioConfig::default());
+        assert_eq!(std::env::var("PIPEWIRE_LATENCY").unwrap(), "1024/48000");
+        std::env::remove_var("PIPEWIRE_LATENCY");
+    }
+
+    #[test]
+    fn audio_config_clamps_and_reports_latency() {
+        let out_of_range = AudioConfig {
+            sample_rate: 1,
+            buffer_frames: 1_000_000,
+        }
+        .clamped();
+        assert_eq!(out_of_range.sample_rate, MIN_SAMPLE_RATE);
+        assert_eq!(out_of_range.buffer_frames, MAX_BUFFER_FRAMES);
+
+        // 128 trames à 48 kHz ≈ 2,7 ms, la latence visée par défaut.
+        let default = AudioConfig::default();
+        assert!((default.latency_ms() - 2.666).abs() < 0.01);
     }
 
     /// Les préréglages doivent rester dans les bornes FluidSynth, ne rien
@@ -891,6 +1107,7 @@ mod fx_tests {
     /// FluidSynth (réglages `synth.*` à la création, setters ensuite).
     #[test]
     fn fx_options_reach_the_fluidsynth_engine() {
+        let _guard = AUDIO_TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         let Some(sf) = test_soundfont() else {
             eprintln!("aucun SoundFont de test, test ignoré");
             return;

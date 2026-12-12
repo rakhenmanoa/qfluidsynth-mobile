@@ -43,6 +43,11 @@ ApplicationWindow {
 
     property int currentTab: 0
     property var instruments: []
+    readonly property var sampleRates: [44100, 48000, 88200, 96000]
+    readonly property var bufferSizes: [64, 128, 256, 512, 1024]
+    readonly property real latencyMs: controller.sample_rate > 0
+        ? controller.buffer_frames * 1000.0 / controller.sample_rate
+        : 0
     readonly property var instrumentNames: instruments.map(function (item) {
         return item.name
     })
@@ -255,6 +260,9 @@ ApplicationWindow {
             snapMode: fxRow.snapMode
             value: fxRow.value
             onMoved: fxRow.slid(value)
+            // Les réglages s'appliquent en direct, mais le fichier de
+            // configuration n'est écrit qu'au relâchement du curseur.
+            onPressedChanged: if (!pressed) controller.flush_settings()
         }
         Text {
             text: fxRow.value.toFixed(fxRow.decimals)
@@ -287,7 +295,10 @@ ApplicationWindow {
         }
         Switch {
             checked: fxSwitchRow.checked
-            onToggled: fxSwitchRow.toggledFx(checked)
+            onToggled: {
+                fxSwitchRow.toggledFx(checked)
+                controller.flush_settings()
+            }
         }
     }
 
@@ -461,8 +472,50 @@ ApplicationWindow {
 
                             Text {
                                 Layout.fillWidth: true
-                                text: "Vide = sortie par défaut du système (PipeWire / PulseAudio / ALSA). Défauts alignés sur pw-jack fluidsynth : 48 kHz, gain 5, latence PipeWire 128/48000 (PIPEWIRE_LATENCY)."
+                                text: "Vide = sortie par défaut du système (PipeWire / PulseAudio / ALSA)."
                                 color: root.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 12
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+                                    FieldLabel { text: "Echantillonnage" }
+                                    StyledCombo {
+                                        Layout.fillWidth: true
+                                        model: root.sampleRates
+                                        currentIndex: Math.max(0, root.sampleRates.indexOf(controller.sample_rate))
+                                        onActivated: controller.apply_sample_rate(root.sampleRates[currentIndex])
+                                    }
+                                }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+                                    FieldLabel { text: "Tampon (échantillons)" }
+                                    StyledCombo {
+                                        Layout.fillWidth: true
+                                        model: root.bufferSizes
+                                        currentIndex: Math.max(0, root.bufferSizes.indexOf(controller.buffer_frames))
+                                        onActivated: controller.apply_buffer_frames(root.bufferSizes[currentIndex])
+                                    }
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Latence de sortie visée : " + root.latencyMs.toFixed(1) + " ms ("
+                                      + controller.buffer_frames + " échantillons à "
+                                      + controller.sample_rate + " Hz). Le tampon est imposé au pilote ; "
+                                      + "PipeWire reçoit PIPEWIRE_LATENCY=" + controller.buffer_frames
+                                      + "/" + controller.sample_rate
+                                      + ". Plus petit = plus réactif, mais risque de craquements."
+                                color: root.latencyMs > 12 ? root.warning : root.muted
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
                             }
@@ -480,6 +533,7 @@ ApplicationWindow {
                                     to: 10.0
                                     value: controller.gain
                                     onMoved: controller.apply_gain_value(value)
+                                    onPressedChanged: if (!pressed) controller.flush_settings()
                                 }
 
                                 Text {

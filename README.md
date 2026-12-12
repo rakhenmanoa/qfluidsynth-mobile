@@ -21,6 +21,7 @@ sortie audio choisie.
 - **Sortie audio** : choix du périphérique de sortie CPAL (par défaut : sortie
   système PipeWire / PulseAudio / ALSA).
 - **Gain** réglable sur l'échelle FluidSynth (0–10, défaut **5** comme `fluidsynth -g 5`) appliqué directement au synthétiseur.
+- **Echantillonnage et tampon** réglables (44,1 / 48 / 88,2 / 96 kHz ; 64 à 1024 échantillons), avec la latence résultante affichée. Le tampon est imposé au pilote pour éviter la latence par défaut.
 - **Instrument** General MIDI par défaut (programme du canal 0), avec aperçu
   sonore de 4 secondes pour tester l'instrument et le SoundFont.
 - Réglages persistés en JSON dans
@@ -54,7 +55,11 @@ L'application s'ouvre dans une fenêtre portrait de 420 × 880, adaptée aux
 PIPEWIRE_LATENCY=128/48000 pw-jack fluidsynth -g 5 -a jack -j -m alsa_seq -o midi.autoconnect=1 -r 48000 -R 0 -C 0 /usr/share/soundfonts/FluidR3_GM.sf2
 ```
 
-L'application reprend ces valeurs : **gain 5** (curseur 0–10), **48 000 Hz** quand le périphérique le permet, **reverb/chorus coupés**, autoconnexion au clavier sélectionné (équivalent `midi.autoconnect=1`), et `PIPEWIRE_LATENCY=128/48000` posée par défaut avant l'ouverture ALSA si elle n'est pas déjà définie. Lancement basse latence recommandé :
+L'application reprend ces valeurs : **gain 5** (curseur 0–10), **48 000 Hz** par défaut (`-r 48000`), **reverb/chorus coupés**, autoconnexion au clavier sélectionné (équivalent `midi.autoconnect=1`).
+
+**Latence** : le tampon audio est **imposé au pilote** (`BufferSize::Fixed`) au lieu de laisser ALSA/PipeWire choisir des tailles de plusieurs dizaines de millisecondes. Défaut **128 échantillons à 48 kHz ≈ 2,7 ms** de sortie, réglable dans l'application (64 à 1024 échantillons) avec la latence affichée en direct ; `PIPEWIRE_LATENCY` est posée à la même valeur avant l'ouverture du flux et réajustée à chaque changement, sans jamais écraser une valeur que l'utilisateur a définie lui-même. Si un pilote refuse le tampon fixe, l'application retombe sur son tampon par défaut et le signale. Un tampon trop petit provoque des craquements : 64 échantillons n'est pas garanti sur toutes les machines.
+
+Lancement basse latence recommandé :
 
 ```bash
 PIPEWIRE_LATENCY=128/48000 pw-jack ./target/release/qfluidsynth-mobile
