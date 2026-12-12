@@ -318,7 +318,7 @@ ApplicationWindow {
 
                             Text {
                                 Layout.fillWidth: true
-                                text: " Désactivé : le son interne du clavier est coupé, seul FluidSynth sonne. Activé : le clavier garde son son direct."
+                                text: " Désactivé : le son interne du clavier est coupé, seul FluidSynth sonne. Activé : le clavier garde son son direct. Envoi CC 122 (B0 7A 00 / 7F) via abonnement ALSA, repli RawMIDI hw:N,0,0 / amidi — le statut confirme la cible réellement touchée."
                                 color: root.muted
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
@@ -356,7 +356,7 @@ ApplicationWindow {
 
                     Text {
                         Layout.fillWidth: true
-                        text: "Vide = sortie par défaut du système (PipeWire / PulseAudio / ALSA)."
+                        text: "Vide = sortie par défaut du système (PipeWire / PulseAudio / ALSA). Défauts alignés sur pw-jack fluidsynth : 48 kHz, gain 5, latence PipeWire 128/48000 (PIPEWIRE_LATENCY)."
                         color: root.muted
                         font.pixelSize: 12
                         wrapMode: Text.WordWrap
@@ -372,13 +372,13 @@ ApplicationWindow {
                             id: gainSlider
                             Layout.fillWidth: true
                             from: 0.0
-                            to: 2.0
+                            to: 10.0
                             value: controller.gain
                             onMoved: controller.apply_gain_value(value)
                         }
 
                         Text {
-                            text: Math.round(gainSlider.value * 100) + " %"
+                            text: gainSlider.value.toFixed(1)
                             color: root.text
                             font.pixelSize: 12
                             horizontalAlignment: Text.AlignRight

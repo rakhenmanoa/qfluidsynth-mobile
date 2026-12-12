@@ -39,7 +39,8 @@ pub struct Settings {
 }
 
 fn default_gain() -> f32 {
-    1.0
+    // Aligné sur `fluidsynth -g 5` (échelle FluidSynth directe).
+    crate::audio::DEFAULT_GAIN
 }
 
 fn default_local_control() -> bool {
@@ -55,7 +56,7 @@ impl Default for Settings {
             active_soundfont: 0,
             output_device: String::new(),
             midi_input: String::new(),
-            gain: 1.0,
+            gain: crate::audio::DEFAULT_GAIN,
             local_control: true,
             program: 0,
         }
@@ -103,7 +104,7 @@ pub fn load_from(path: &Path) -> ConfigFile {
         config.settings.active_soundfont = 0;
     }
     if config.settings.gain == 0.0 {
-        config.settings.gain = 1.0;
+        config.settings.gain = crate::audio::DEFAULT_GAIN;
     }
     if config.settings.soundfont.is_empty() {
         if let Some(first) = config.settings.soundfonts.first() {

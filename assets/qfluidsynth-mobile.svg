@@ -6,11 +6,38 @@
       <stop offset="1" stop-color="#22d3ee"/>
     </linearGradient>
   </defs>
-  <rect x="2" y="2" width="60" height="60" rx="16" fill="#0b0e14"/>
-  <circle cx="32" cy="34" r="18" fill="none" stroke="url(#g)" stroke-width="3.5"/>
-  <path d="M19 12l-6 6M45 12l6 6" stroke="#5eead4" stroke-width="3.5" stroke-linecap="round"/>
-  <path d="M32 22v13l9 6" fill="none" stroke="#eef3fb" stroke-width="3.5"
-        stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M47 25v9" stroke="#fb7185" stroke-width="3" stroke-linecap="round"/>
-  <circle cx="47" cy="38" r="2.2" fill="#fb7185"/>
+
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="#0b0e14" stroke="#26303f" stroke-width="1.5"/>
+
+  <!-- Synth output wave -->
+  <g fill="url(#g)">
+    <rect x="17" y="16" width="4.5" height="9" rx="2.25"/>
+    <rect x="24" y="11" width="4.5" height="19" rx="2.25"/>
+    <rect x="31" y="7" width="4.5" height="27" rx="2.25"/>
+    <rect x="38" y="11" width="4.5" height="19" rx="2.25"/>
+    <rect x="45" y="16" width="4.5" height="9" rx="2.25"/>
+  </g>
+
+  <!-- MIDI keyboard body -->
+  <rect x="6" y="34" width="52" height="24" rx="6" fill="#141a24" stroke="#5eead4" stroke-width="2"/>
+
+  <!-- Control dots -->
+  <circle cx="13" cy="39.5" r="1.8" fill="#5eead4"/>
+  <circle cx="19" cy="39.5" r="1.8" fill="#22d3ee"/>
+  <rect x="47" y="37.5" width="7" height="4" rx="2" fill="none" stroke="#5eead4" stroke-width="1.4"/>
+
+  <!-- White keys -->
+  <rect x="10" y="43" width="44" height="12" rx="2" fill="#eef3fb"/>
+  <g stroke="#0b0e14" stroke-width="1.2">
+    <path d="M16.3 43v12M22.6 43v12M28.9 43v12M35.1 43v12M41.4 43v12M47.7 43v12"/>
+  </g>
+
+  <!-- Black keys: 2-3-2 pattern -->
+  <g fill="#0b0e14">
+    <rect x="14.6" y="43" width="3.4" height="7.5" rx="1"/>
+    <rect x="20.9" y="43" width="3.4" height="7.5" rx="1"/>
+    <rect x="33.4" y="43" width="3.4" height="7.5" rx="1"/>
+    <rect x="39.7" y="43" width="3.4" height="7.5" rx="1"/>
+    <rect x="46" y="43" width="3.4" height="7.5" rx="1"/>
+  </g>
 </svg>

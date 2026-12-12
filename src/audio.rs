@@ -1,4 +1,13 @@
 //! Synthèse FluidSynth : clavier MIDI et sortie CPAL.
+//!
+//! Défauts alignés sur : `PIPEWIRE_LATENCY=128/48000 pw-jack fluidsynth
+//! -g 5 -a jack -j -m alsa_seq -o midi.autoconnect=1 -r 48000 -R 0 -C 0`.
+
+use std::io::Write as _;
+
+pub const DEFAULT_GAIN: f32 = 5.0;
+pub const MAX_GAIN: f32 = 10.0;
+pub const PREFERRED_SAMPLE_RATE: u32 = 48_000;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
@@ -115,7 +124,7 @@ fn create_fluid(soundfonts: &[String], active: usize, sample_rate: u32) -> Resul
             return Err("FluidSynth n'a pas pu créer ses réglages".to_string());
         }
         set_num(settings, "synth.sample-rate", sample_rate as f64);
-        set_num(settings, "synth.gain", 0.8);
+        set_num(settings, "synth.gain", DEFAULT_GAIN as f64);
         set_int(settings, "synth.polyphony", 64);
         set_int(settings, "synth.reverb.active", 0);
         set_int(settings, "synth.chorus.active", 0);
@@ -171,6 +180,9 @@ pub fn list_output_devices() -> Vec<String> {
 
 pub fn list_midi_inputs() -> Vec<(String, String)> {
     let mut out = Vec::new();
+    for (hw, label) in list_rawmidi_ports() {
+        out.push((format!("raw:{hw}"), label));
+    }
     let seq = match alsa::seq::Seq::open(None, None, true) {
         Ok(s) => s,
         Err(_) => return out,
@@ -189,6 +201,152 @@ pub fn list_midi_inputs() -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// Ports RawMIDI matériels (`hw:N,0,0`) avec nom de carte (ex. Yamaha).
+pub fn list_rawmidi_ports() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for card_idx in 0..8u32 {
+        let ctl_name = format!("hw:{card_idx}");
+        let ctl = match alsa::ctl::Ctl::new(&ctl_name, true) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let card_name = ctl.card_info().ok().and_then(|info| info.get_longname().or_else(|_| info.get_name()).ok().map(|s| s.to_string())).unwrap_or_else(|| format!("Carte {card_idx}"));
+        let mut count = 0usize;
+        for item in alsa::rawmidi::Iter::new(&ctl) {
+            if item.is_err() { break; }
+            count += 1;
+        }
+        if count == 0 { continue; }
+        out.push((format!("{card_idx},0,0"), format!("{card_name} (hw:{card_idx},0,0)")));
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalControlTarget {
+    Seq { client: i32, port: i32, label: String },
+    Raw { hw: String, label: String },
+}
+
+pub fn resolve_local_control_target(port_id: &str) -> Result<LocalControlTarget, String> {
+    if let Some(hw) = port_id.strip_prefix("raw:") {
+        let hw = hw.strip_prefix("hw:").unwrap_or(hw).to_string();
+        validate_hw_port(&hw)?;
+        return Ok(LocalControlTarget::Raw { label: format!("hw:{hw}"), hw });
+    }
+    let parts: Vec<&str> = port_id.split(':').collect();
+    if parts.len() != 2 { return Err("Identifiant de port MIDI invalide".to_string()); }
+    let client_id: i32 = parts[0].parse().map_err(|_| "Client MIDI invalide".to_string())?;
+    let port_num: i32 = parts[1].parse().map_err(|_| "Port MIDI invalide".to_string())?;
+    let seq = alsa::seq::Seq::open(None, Some(alsa::Direction::Playback), true).map_err(|e| format!("Impossible d'ouvrir le séquenceur ALSA : {e}"))?;
+    let _ = seq.set_client_name(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile\0").unwrap());
+    let client_name = seq.get_any_client_info(client_id).ok().and_then(|info| info.get_name().ok().map(|s| s.to_string())).unwrap_or_else(|| format!("client {client_id}"));
+    let mut writable: Option<i32> = None;
+    for port in alsa::seq::PortIter::new(&seq, client_id) {
+        if port.get_capability().contains(alsa::seq::PortCap::WRITE) { writable = Some(port.get_port()); break; }
+    }
+    let dest_port = writable.unwrap_or(port_num);
+    Ok(LocalControlTarget::Seq { client: client_id, port: dest_port, label: format!("{client_name} ({client_id}:{dest_port})") })
+}
+
+fn validate_hw_port(hw: &str) -> Result<(), String> {
+    let card: i32 = hw.split(',').next().ok_or_else(|| "Port RawMIDI invalide".to_string())?.parse().map_err(|_| "Port RawMIDI invalide".to_string())?;
+    if !(0..16).contains(&card) { return Err("Port RawMIDI invalide".to_string()); }
+    Ok(())
+}
+
+fn send_via_rawmidi(hw: &str, bytes: &[u8; 3]) -> Result<(), String> {
+    let name = format!("hw:{hw}");
+    let mut raw = alsa::rawmidi::Rawmidi::new(&name, alsa::Direction::Playback, false).map_err(|e| format!("Impossible d'ouvrir {name} : {e}"))?;
+    raw.io().write_all(bytes).map_err(|e| format!("Écriture RawMIDI vers {name} impossible : {e}"))?;
+    raw.drain().map_err(|e| format!("Vidange RawMIDI {name} impossible : {e}"))?;
+    Ok(())
+}
+
+fn send_via_amidi(hw: &str, bytes: &[u8; 3]) -> Result<(), String> {
+    let hex = format!("{:02X} {:02X} {:02X}", bytes[0], bytes[1], bytes[2]);
+    let port = format!("hw:{hw}");
+    let output = std::process::Command::new("amidi").args(["-p", &port, "-S", &hex]).output().map_err(|e| format!("Lancement de amidi impossible : {e}"))?;
+    if output.status.success() { Ok(()) } else { let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string(); Err(format!("amidi -p {port} -S \"{hex}\" a échoué ({}) : {stderr}", output.status)) }
+}
+
+fn raw_fallback_for_seq_client(_client: i32, bytes: &[u8; 3]) -> Result<String, String> {
+    // Repli sur les ports RawMIDI *réellement détectés* (jamais un numéro de
+    // carte deviné depuis l'id sequencer, sans rapport avec le bus ALSA).
+    // Priorité au port dont le nom de carte contient « Yamaha ».
+    let mut ports = list_rawmidi_ports();
+    if ports.is_empty() {
+        return Err("aucun port RawMIDI détecté (amidi -l vide)".to_string());
+    }
+    ports.sort_by_key(|(_, label)| !label.to_lowercase().contains("yamaha"));
+    let preferred = ports[0].0.clone();
+    let mut last_err = String::new();
+    for (hw, _label) in &ports {
+        match send_via_rawmidi(hw, bytes) {
+            Ok(()) => return Ok(format!("hw:{hw}")),
+            Err(e) => last_err = e,
+        }
+    }
+    match send_via_amidi(&preferred, bytes) {
+        Ok(()) => Ok(format!("hw:{preferred}")),
+        Err(e) => Err(format!("{last_err} ; amidi : {e}")),
+    }
+}
+
+/// Correspondance port RawMIDI (`hw:N,0,0`) -> port ALSA sequencer
+/// (`client:port`) portant les notes. L'appairage se fait sur le nom de
+/// carte/clavier (ex. « Yamaha … » présent des deux côtés) ; `None` si aucun
+/// port sequencer ne correspond, auquel cas les notes ne sont pas routées.
+pub fn seq_port_for_raw(hw: &str) -> Option<String> {
+    let hw = hw.strip_prefix("raw:").unwrap_or(hw).strip_prefix("hw:").unwrap_or(hw);
+    let label = list_rawmidi_ports().into_iter().find(|(h, _)| h == hw).map(|(_, l)| l)?;
+    let base = label.split(" (hw:").next().unwrap_or(&label).trim().to_lowercase();
+    let seq = alsa::seq::Seq::open(None, None, true).ok()?;
+    let mut fallback: Option<String> = None;
+    for client in alsa::seq::ClientIter::new(&seq) {
+        let cid = client.get_client();
+        if cid <= 14 { continue; } // System (0) et Midi Through (14) : pas du matériel.
+        let cname = client.get_name().unwrap_or("?").trim().to_lowercase();
+        for port in alsa::seq::PortIter::new(&seq, cid) {
+            let caps = port.get_capability();
+            if !(caps.contains(alsa::seq::PortCap::READ) && caps.contains(alsa::seq::PortCap::SUBS_READ)) { continue; }
+            let candidate = format!("{}:{}", cid, port.get_port());
+            if cname == base || base.contains(&cname) || cname.contains(&base) {
+                return Some(candidate);
+            }
+            if fallback.is_none() && (cname.contains("yamaha") || base.contains("yamaha")) {
+                fallback = Some(candidate);
+            }
+        }
+    }
+    fallback
+}
+
+fn send_cc122_via_seq(client: i32, port: i32, value: u8) -> Result<(), String> {
+    let seq = alsa::seq::Seq::open(None, None, true).map_err(|e| format!("Impossible d'ouvrir le séquenceur ALSA : {e}"))?;
+    let _ = seq.set_client_name(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile\0").unwrap());
+    let our_port = seq.create_simple_port(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile out\0").unwrap(), alsa::seq::PortCap::READ | alsa::seq::PortCap::SUBS_READ, alsa::seq::PortType::MIDI_GENERIC).map_err(|e| format!("Impossible de créer le port de sortie : {e}"))?;
+    let our_client = seq.client_id().map_err(|e| format!("Client ALSA inconnu : {e}"))?;
+    let mut ps = alsa::seq::PortSubscribe::empty().map_err(|e| format!("Abonnement ALSA impossible : {e}"))?;
+    ps.set_sender(alsa::seq::Addr { client: our_client, port: our_port });
+    ps.set_dest(alsa::seq::Addr { client, port });
+    seq.subscribe_port(&ps).map_err(|e| format!("Abonnement vers {client}:{port} refusé : {e}"))?;
+    let mut ev = alsa::seq::Event::new(alsa::seq::EventType::Controller, &alsa::seq::EvCtrl { channel: 0, param: 122, value: value as i32 });
+    ev.set_source(our_port);
+    ev.set_dest(alsa::seq::Addr { client, port });
+    ev.set_direct();
+    let result = seq.event_output_direct(&mut ev).map(|_| ()).map_err(|e| format!("Échec de l'envoi MIDI vers {client}:{port} : {e}")).and_then(|_| seq.drain_output().map(|_| ()).map_err(|e| format!("Vidange de la file ALSA impossible : {e}")));
+    let _ = seq.unsubscribe_port(alsa::seq::Addr { client: our_client, port: our_port }, alsa::seq::Addr { client, port });
+    result
+}
+
+pub fn describe_yamaha_port() -> String {
+    let raws = list_rawmidi_ports();
+    if raws.is_empty() { return "Yamaha non détecté (aucun port RawMIDI, amidi -l vide) — branchez le clavier USB puis Rafraîchir.".to_string(); }
+    for (_hw, label) in &raws { if label.to_lowercase().contains("yamaha") { return format!("Yamaha détecté : {label} — CC122/local control via ce port."); } }
+    format!("Ports RawMIDI détectés : {} — sélectionnez votre clavier dans la liste.", raws.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>().join(" ; "))
 }
 
 struct Player {
@@ -241,7 +399,7 @@ impl Player {
     }
 
     fn apply_gain(&self) {
-        unsafe { fluid_synth_set_gain(self.fluid.synth, 0.8 * self.gain); }
+        unsafe { fluid_synth_set_gain(self.fluid.synth, self.gain); }
     }
 
     fn stop_preview(&mut self) {
@@ -305,7 +463,7 @@ impl Player {
                 }
             }
             AudioCommand::SetGain(gain) => {
-                self.gain = gain.clamp(0.0, 2.0);
+                self.gain = gain.clamp(0.0, MAX_GAIN);
                 self.apply_gain();
             }
         }
@@ -390,7 +548,9 @@ impl SynthAudio {
         };
         let supported = device.default_output_config().map_err(|e| format!("Configuration audio indisponible: {e}"))?;
         let sample_format = supported.sample_format();
-        let config: StreamConfig = supported.into();
+        let mut config: StreamConfig = supported.into();
+        // 48000 Hz prefered (like -r 48000) when the device range allows it.
+        if (8000..=192_000).contains(&PREFERRED_SAMPLE_RATE) { config.sample_rate.0 = PREFERRED_SAMPLE_RATE; }
         let channels = config.channels.max(1) as usize;
         let sample_rate = config.sample_rate.0.max(8_000);
 
@@ -406,6 +566,9 @@ impl SynthAudio {
         let producer = Arc::new(Mutex::new(producer));
 
         let mut player = player;
+        // Applique dès l'ouverture le gain enregistré (create_fluid ne met
+        // que le défaut 5.0, pas la valeur restaurée de la config).
+        player.apply_gain();
         let err_fn = |err| eprintln!("Erreur du flux audio de sortie: {err}");
 
         macro_rules! build {
@@ -500,59 +663,26 @@ impl SynthAudio {
     }
 }
 
-pub fn send_local_control(port_id: &str, enabled: bool) -> Result<(), String> {
-    let parts: Vec<&str> = port_id.split(':').collect();
-    if parts.len() != 2 {
-        return Err("Identifiant de port MIDI invalide".to_string());
-    }
-    let client_id: i32 = parts[0].parse().map_err(|_| "Client MIDI invalide".to_string())?;
-
-    let seq = alsa::seq::Seq::open(None, Some(alsa::Direction::Playback), true)
-        .map_err(|e| format!("Impossible d'ouvrir le séquenceur ALSA : {e}"))?;
-    let _ = seq.set_client_name(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile\0").unwrap());
-
-    // Cherche un port d'entrée (writable) sur le même client.
-    let mut target_port: i32 = parts[1].parse().unwrap_or(-1);
-    let mut found = false;
-    for port in alsa::seq::PortIter::new(&seq, client_id) {
-        let caps = port.get_capability();
-        if caps.contains(alsa::seq::PortCap::WRITE) {
-            target_port = port.get_port();
-            found = true;
-            break;
+pub fn send_local_control(port_id: &str, enabled: bool) -> Result<String, String> {
+    let value: u8 = if enabled { 0x7F } else { 0x00 };
+    let bytes = [0xB0u8, 0x7A, value];
+    let target = resolve_local_control_target(port_id)?;
+    match target {
+        LocalControlTarget::Seq { client, port, label } => {
+            match send_cc122_via_seq(client, port, value) {
+                Ok(()) => Ok(format!("Local {} envoyé à {label} (CC122 B0 7A {:02X}) via abonnement ALSA", if enabled { "On" } else { "Off" }, value)),
+                Err(seq_err) => match raw_fallback_for_seq_client(client, &bytes) {
+                    Ok(target_label) => Ok(format!("Local {} envoyé à {target_label} (CC122 B0 7A {:02X}) via RawMIDI ({seq_err})", if enabled { "On" } else { "Off" }, value)),
+                    Err(raw_err) => Err(format!("CC122 non envoyé à {label} : {seq_err} ; repli RawMIDI : {raw_err}")),
+                },
+            }
         }
-    }
-    if target_port < 0 {
-        return Err("Port MIDI d'entrée introuvable".to_string());
-    }
-
-    let our_port = seq
-        .create_simple_port(
-            std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile out\0").unwrap(),
-            alsa::seq::PortCap::READ | alsa::seq::PortCap::SUBS_READ,
-            alsa::seq::PortType::MIDI_GENERIC,
-        )
-        .map_err(|e| format!("Impossible de créer le port de sortie : {e}"))?;
-
-    let value = if enabled { 127 } else { 0 };
-    let mut ev = alsa::seq::Event::new(
-        alsa::seq::EventType::Controller,
-        &alsa::seq::EvCtrl {
-            channel: 0,
-            param: 122,
-            value,
+        LocalControlTarget::Raw { hw, label } => match send_via_rawmidi(&hw, &bytes) {
+            Ok(()) => Ok(format!("Local {} envoyé à {label} (CC122 B0 7A {:02X}) via RawMIDI", if enabled { "On" } else { "Off" }, value)),
+            Err(raw_err) => match send_via_amidi(&hw, &bytes) {
+                Ok(()) => Ok(format!("Local {} envoyé à {label} (CC122 B0 7A {:02X}) via amidi ({raw_err})", if enabled { "On" } else { "Off" }, value)),
+                Err(amidi_err) => Err(format!("CC122 non envoyé à {label} : {raw_err} ; amidi : {amidi_err}")),
+            },
         },
-    );
-    ev.set_source(our_port);
-    ev.set_dest(alsa::seq::Addr {
-        client: client_id,
-        port: target_port,
-    });
-    ev.set_direct();
-    seq
-        .event_output_direct(&mut ev)
-        .map_err(|e| format!("Échec de l'envoi MIDI : {e}"))?;
-    let _ = seq.drain_output();
-    let _ = found;
-    Ok(())
+    }
 }

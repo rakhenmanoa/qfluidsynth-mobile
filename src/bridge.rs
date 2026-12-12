@@ -204,10 +204,10 @@ impl qobject::MidiController {
         self.as_mut().refresh_devices();
         let midi_id = self.rust().settings.midi_input.clone();
         if !midi_id.is_empty() {
+            // apply_midi_input envoie déjà le CC122 enregistré : un seul envoi.
             self.as_mut().apply_midi_input(&QString::from(&midi_id));
-            // Réapplique l'état Local control enregistré.
-            let enabled = self.rust().settings.local_control;
-            let _ = crate::audio::send_local_control(&midi_id, enabled);
+        } else {
+            self.as_mut().set_status_text(QString::from(&crate::audio::describe_yamaha_port()));
         }
     }
 
@@ -265,7 +265,7 @@ impl qobject::MidiController {
     }
 
     pub fn apply_gain_value(mut self: Pin<&mut Self>, gain: f32) {
-        let gain = gain.clamp(0.0, 2.0);
+        let gain = gain.clamp(0.0, crate::audio::MAX_GAIN);
         self.as_mut().rust_mut().settings.gain = gain;
         self.as_mut().set_gain(gain);
         if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
@@ -364,7 +364,17 @@ impl qobject::MidiController {
                 let producer = Arc::clone(&audio.producer);
                 let stop = Arc::new(AtomicBool::new(false));
                 let stop_clone = Arc::clone(&stop);
+                let id_for_thread = id.clone();
                 let handle = std::thread::spawn(move || {
+                    let mut id = id_for_thread;
+                    // Un id "raw:N,0,0" ne porte que le CC122 : on route les
+                    // notes via le port sequencer correspondant, si trouvé.
+                    if id.starts_with("raw:") {
+                        match crate::audio::seq_port_for_raw(&id) {
+                            Some(seq_id) => id = seq_id,
+                            None => return, // pas d'équivalent sequencer : pas de notes
+                        }
+                    }
                     use std::ffi::CStr;
                     let seq = match alsa::seq::Seq::open(None, None, true) {
                         Ok(s) => s,
@@ -379,7 +389,8 @@ impl qobject::MidiController {
                         Ok(p) => p,
                         Err(_) => return,
                     };
-                    // Parse "client:port"
+                    // Parse "client:port" sequencer (déjà résolu depuis raw: ci-dessus).
+                    if id.starts_with("raw:") { return; }
                     let parts: Vec<&str> = id.split(':').collect();
                     if parts.len() != 2 { return; }
                     let src_client: i32 = parts[0].parse().unwrap_or(-1);
@@ -451,6 +462,13 @@ impl qobject::MidiController {
             }
         }
         self.as_mut().persist();
+        if !id.is_empty() {
+            let enabled = self.rust().settings.local_control;
+            match crate::audio::send_local_control(&id, enabled) {
+                Ok(msg) => self.as_mut().set_status_text(QString::from(&msg)),
+                Err(err) => self.as_mut().set_status_text(QString::from(&err)),
+            }
+        }
     }
 
     pub fn refresh_devices(mut self: Pin<&mut Self>) {
@@ -479,9 +497,11 @@ impl qobject::MidiController {
         let port = self.rust().settings.midi_input.clone();
         if !port.is_empty() {
             match crate::audio::send_local_control(&port, enabled) {
-                Ok(()) => {}
+                Ok(msg) => self.as_mut().set_status_text(QString::from(&msg)),
                 Err(err) => self.as_mut().set_status_text(QString::from(&err)),
             }
+        } else {
+            self.as_mut().set_status_text(QString::from(&format!("Local control {} enregistré, mais aucun clavier sélectionné : {}", if enabled { "On" } else { "Off" }, crate::audio::describe_yamaha_port())));
         }
         self.as_mut().persist();
     }

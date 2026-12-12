@@ -11,15 +11,14 @@ sortie audio choisie.
 - **Entrée MIDI** : sélection du périphérique d'entrée ALSA (clavier USB…),
   notes on/off avec vélocité, changements de programme et all-notes-off
   transmis à FluidSynth.
-- **Local control on/off** : envoi du CC 122 au clavier. Désactivé, le son
-  direct du clavier est coupé et seul l'ordinateur sonne ; activé, le clavier
-  garde son son interne.
+- **Local control on/off** : envoi du CC 122 (`B0 7A 00` = Off, `B0 7A 7F` = On) au clavier via un abonnement ALSA sequencer au port writable du clavier, avec repli RawMIDI `hw:N,0,0` puis `amidi -p hw:N,0,0 -S "B0 7A xx"`. Désactivé, le son direct du clavier est coupé et seul l'ordinateur sonne ; activé, le clavier garde son son interne. Le statut confirme la cible réellement touchée (ex. `Local Off envoyé à Yamaha (hw:1,0,0) …`).
+  Repérage du port Yamaha : `amidi -l` puis `amidi -p hw:1,0,0 -S "B0 7A 00"` (Local Off) / `"B0 7A 7F"` (Local On), en remplaçant `hw:1,0,0` par le port indiqué par `amidi -l`.
 - **SoundFonts** : chargement de plusieurs fichiers `.sf2` / `.sf3` (sélecteur
   de fichiers ou chemin), validation immédiate, choix du SoundFont actif et
   retrait de la liste.
 - **Sortie audio** : choix du périphérique de sortie CPAL (par défaut : sortie
   système PipeWire / PulseAudio / ALSA).
-- **Gain** réglable (0–200 %) appliqué directement au synthétiseur.
+- **Gain** réglable sur l'échelle FluidSynth (0–10, défaut **5** comme `fluidsynth -g 5`) appliqué directement au synthétiseur.
 - **Instrument** General MIDI par défaut (programme du canal 0), avec aperçu
   sonore de 4 secondes pour tester l'instrument et le SoundFont.
 - Réglages persistés en JSON dans
@@ -46,6 +45,19 @@ cargo run --release
 
 L'application s'ouvre dans une fenêtre portrait de 420 × 880, adaptée aux
 écrans de téléphone (Phosh, Plasma Mobile, Wayland mobile) comme au bureau.
+
+### Réglages audio par défaut (alignés sur la commande de référence)
+
+```bash
+PIPEWIRE_LATENCY=128/48000 pw-jack fluidsynth -g 5 -a jack -j -m alsa_seq -o midi.autoconnect=1 -r 48000 -R 0 -C 0 /usr/share/soundfonts/FluidR3_GM.sf2
+```
+
+L'application reprend ces valeurs : **gain 5** (curseur 0–10), **48 000 Hz** quand le périphérique le permet, **reverb/chorus coupés**, autoconnexion au clavier sélectionné (équivalent `midi.autoconnect=1`), et `PIPEWIRE_LATENCY=128/48000` posée par défaut avant l'ouverture ALSA si elle n'est pas déjà définie. Lancement basse latence recommandé :
+
+```bash
+PIPEWIRE_LATENCY=128/48000 pw-jack ./target/release/qfluidsynth-mobile
+```
+
 
 ### Paquet Arch Linux (.pkg.tar.xz)
 
