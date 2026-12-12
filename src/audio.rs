@@ -28,6 +28,70 @@ const PREVIEW_MOTIF: [i8; 16] = [
     0, 12, 7, 12, 15, 12, 7, 12, 0, 12, 7, 12, 19, 15, 12, 7,
 ];
 
+/// Options temps réel du synthétiseur FluidSynth (onglet « FluidSynth »,
+/// à la qsynth). Appliquées à la création via les réglages `synth.*`,
+/// puis en cours de lecture via les setters FluidSynth group -1.
+/// `#[serde(default)]` : un objet `fx` partiel (ancienne config, ou champ
+/// ajouté plus tard) garde les défauts au lieu de faire échouer la lecture
+/// de toute la configuration.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SynthFxOptions {
+    pub reverb_on: bool,
+    pub reverb_room_size: f64,
+    pub reverb_damp: f64,
+    pub reverb_level: f64,
+    pub reverb_width: f64,
+    pub chorus_on: bool,
+    pub chorus_nr: i32,
+    pub chorus_level: f64,
+    pub chorus_speed: f64,
+    pub chorus_depth: f64,
+    /// 0 = sinusoïde, 1 = triangle (FLUID_CHORUS_MOD_*).
+    pub chorus_type: i32,
+    pub polyphony: i32,
+}
+
+impl Default for SynthFxOptions {
+    fn default() -> Self {
+        // Défauts utilisateur alignés `-R 0 -C 0` : effets coupés au
+        // premier lancement, paramètres aux valeurs FluidSynth 2.4+.
+        Self {
+            reverb_on: false,
+            reverb_room_size: 0.2,
+            reverb_damp: 0.0,
+            reverb_level: 0.9,
+            reverb_width: 0.5,
+            chorus_on: false,
+            chorus_nr: 3,
+            chorus_level: 0.6,
+            chorus_speed: 0.2,
+            chorus_depth: 4.25,
+            chorus_type: 0,
+            polyphony: 64,
+        }
+    }
+}
+
+impl SynthFxOptions {
+    /// Borne chaque valeur dans la plage acceptée par FluidSynth 2.x.
+    pub fn clamped(self) -> Self {
+        Self {
+            reverb_room_size: self.reverb_room_size.clamp(0.0, 1.0),
+            reverb_damp: self.reverb_damp.clamp(0.0, 1.0),
+            reverb_level: self.reverb_level.clamp(0.0, 1.0),
+            reverb_width: self.reverb_width.clamp(0.0, 100.0),
+            chorus_nr: self.chorus_nr.clamp(0, 99),
+            chorus_level: self.chorus_level.clamp(0.0, 10.0),
+            chorus_speed: self.chorus_speed.clamp(0.1, 5.0),
+            chorus_depth: self.chorus_depth.clamp(0.0, 256.0),
+            chorus_type: self.chorus_type.clamp(0, 1),
+            polyphony: self.polyphony.clamp(1, 1024),
+            ..self
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum AudioCommand {
     StartPreview {
@@ -51,6 +115,7 @@ pub enum AudioCommand {
     MidiAllNotesOff,
     SetActiveSoundfont(usize),
     SetGain(f32),
+    SetFxOptions(SynthFxOptions),
 }
 
 #[repr(C)]
@@ -75,6 +140,22 @@ extern "C" {
     fn fluid_synth_noteoff(synth: *mut FluidSynth, chan: c_int, key: c_int) -> c_int;
     fn fluid_synth_all_sounds_off(synth: *mut FluidSynth, chan: c_int) -> c_int;
     fn fluid_synth_set_gain(synth: *mut FluidSynth, gain: c_float);
+    fn fluid_synth_reverb_on(synth: *mut FluidSynth, fx_group: c_int, on: c_int) -> c_int;
+    fn fluid_synth_set_reverb_group_roomsize(synth: *mut FluidSynth, fx_group: c_int, roomsize: c_double) -> c_int;
+    fn fluid_synth_set_reverb_group_damp(synth: *mut FluidSynth, fx_group: c_int, damp: c_double) -> c_int;
+    fn fluid_synth_set_reverb_group_width(synth: *mut FluidSynth, fx_group: c_int, width: c_double) -> c_int;
+    fn fluid_synth_set_reverb_group_level(synth: *mut FluidSynth, fx_group: c_int, level: c_double) -> c_int;
+    fn fluid_synth_chorus_on(synth: *mut FluidSynth, fx_group: c_int, on: c_int) -> c_int;
+    fn fluid_synth_set_chorus_group_nr(synth: *mut FluidSynth, fx_group: c_int, nr: c_int) -> c_int;
+    fn fluid_synth_set_chorus_group_level(synth: *mut FluidSynth, fx_group: c_int, level: c_double) -> c_int;
+    fn fluid_synth_set_chorus_group_speed(synth: *mut FluidSynth, fx_group: c_int, speed: c_double) -> c_int;
+    fn fluid_synth_set_chorus_group_depth(synth: *mut FluidSynth, fx_group: c_int, depth: c_double) -> c_int;
+    fn fluid_synth_set_chorus_group_type(synth: *mut FluidSynth, fx_group: c_int, ty: c_int) -> c_int;
+    fn fluid_synth_set_polyphony(synth: *mut FluidSynth, polyphony: c_int) -> c_int;
+    fn fluid_synth_get_reverb_roomsize(synth: *mut FluidSynth) -> c_double;
+    fn fluid_synth_get_chorus_nr(synth: *mut FluidSynth) -> c_int;
+    fn fluid_synth_get_chorus_type(synth: *mut FluidSynth) -> c_int;
+    fn fluid_synth_get_polyphony(synth: *mut FluidSynth) -> c_int;
     fn fluid_synth_write_s16(synth: *mut FluidSynth, len: c_int, lout: *mut c_void, loff: c_int, lincr: c_int, rout: *mut c_void, roff: c_int, rincr: c_int) -> c_int;
 }
 
@@ -114,7 +195,7 @@ fn set_int(settings: *mut FluidSettings, name: &str, value: i32) {
     }
 }
 
-fn create_fluid(soundfonts: &[String], active: usize, sample_rate: u32) -> Result<Fluid, String> {
+fn create_fluid(soundfonts: &[String], active: usize, sample_rate: u32, fx: &SynthFxOptions) -> Result<Fluid, String> {
     if soundfonts.is_empty() {
         return Err("Aucun SoundFont chargé".to_string());
     }
@@ -123,11 +204,22 @@ fn create_fluid(soundfonts: &[String], active: usize, sample_rate: u32) -> Resul
         if settings.is_null() {
             return Err("FluidSynth n'a pas pu créer ses réglages".to_string());
         }
+        let fx = fx.clamped();
         set_num(settings, "synth.sample-rate", sample_rate as f64);
         set_num(settings, "synth.gain", DEFAULT_GAIN as f64);
-        set_int(settings, "synth.polyphony", 64);
-        set_int(settings, "synth.reverb.active", 0);
-        set_int(settings, "synth.chorus.active", 0);
+        set_int(settings, "synth.polyphony", fx.polyphony);
+        set_int(settings, "synth.reverb.active", fx.reverb_on as i32);
+        set_num(settings, "synth.reverb.room-size", fx.reverb_room_size);
+        set_num(settings, "synth.reverb.damp", fx.reverb_damp);
+        set_num(settings, "synth.reverb.width", fx.reverb_width);
+        set_num(settings, "synth.reverb.level", fx.reverb_level);
+        set_int(settings, "synth.chorus.active", fx.chorus_on as i32);
+        set_int(settings, "synth.chorus.nr", fx.chorus_nr);
+        set_num(settings, "synth.chorus.level", fx.chorus_level);
+        set_num(settings, "synth.chorus.speed", fx.chorus_speed);
+        set_num(settings, "synth.chorus.depth", fx.chorus_depth);
+        // Pas de réglage `synth.chorus.type` dans FluidSynth : le type de
+        // modulation passe uniquement par apply_fx() après création.
 
         let synth = new_fluid_synth(settings);
         if synth.is_null() {
@@ -170,7 +262,7 @@ fn create_fluid(soundfonts: &[String], active: usize, sample_rate: u32) -> Resul
 }
 
 pub fn validate_soundfont(path: &str) -> Result<(), String> {
-    create_fluid(&[path.to_string()], 0, 48_000).map(|_| ())
+    create_fluid(&[path.to_string()], 0, 48_000, &SynthFxOptions::default()).map(|_| ())
 }
 
 pub fn list_output_devices() -> Vec<String> {
@@ -354,6 +446,7 @@ struct Player {
     channel_program: [u8; 16],
     active_sfont: usize,
     gain: f32,
+    fx: SynthFxOptions,
     sample_rate: u32,
 
     // Aperçu sonore
@@ -366,13 +459,14 @@ struct Player {
 }
 
 impl Player {
-    fn new(fluid: Fluid, sample_rate: u32, gain: f32) -> Self {
+    fn new(fluid: Fluid, sample_rate: u32, gain: f32, fx: SynthFxOptions) -> Self {
         let active = fluid.active;
         Self {
             fluid,
             channel_program: [0; 16],
             active_sfont: active,
             gain,
+            fx: fx.clamped(),
             sample_rate,
             playing_preview: false,
             frames_left: None,
@@ -400,6 +494,25 @@ impl Player {
 
     fn apply_gain(&self) {
         unsafe { fluid_synth_set_gain(self.fluid.synth, self.gain); }
+    }
+
+    fn apply_fx(&self, fx: &SynthFxOptions) {
+        let fx = fx.clamped();
+        let s = self.fluid.synth;
+        unsafe {
+            fluid_synth_reverb_on(s, -1, fx.reverb_on as c_int);
+            fluid_synth_set_reverb_group_roomsize(s, -1, fx.reverb_room_size);
+            fluid_synth_set_reverb_group_damp(s, -1, fx.reverb_damp);
+            fluid_synth_set_reverb_group_width(s, -1, fx.reverb_width);
+            fluid_synth_set_reverb_group_level(s, -1, fx.reverb_level);
+            fluid_synth_chorus_on(s, -1, fx.chorus_on as c_int);
+            fluid_synth_set_chorus_group_nr(s, -1, fx.chorus_nr);
+            fluid_synth_set_chorus_group_level(s, -1, fx.chorus_level);
+            fluid_synth_set_chorus_group_speed(s, -1, fx.chorus_speed);
+            fluid_synth_set_chorus_group_depth(s, -1, fx.chorus_depth);
+            fluid_synth_set_chorus_group_type(s, -1, fx.chorus_type);
+            fluid_synth_set_polyphony(s, fx.polyphony);
+        }
     }
 
     fn stop_preview(&mut self) {
@@ -465,6 +578,10 @@ impl Player {
             AudioCommand::SetGain(gain) => {
                 self.gain = gain.clamp(0.0, MAX_GAIN);
                 self.apply_gain();
+            }
+            AudioCommand::SetFxOptions(fx) => {
+                self.fx = fx.clamped();
+                self.apply_fx(&self.fx);
             }
         }
     }
@@ -534,10 +651,11 @@ pub struct SynthAudio {
     pub active: usize,
     pub output_device: String,
     pub gain: f32,
+    pub fx: SynthFxOptions,
 }
 
 impl SynthAudio {
-    pub fn new(soundfonts: &[String], active: usize, output_device: &str, gain: f32) -> Result<Self, String> {
+    pub fn new(soundfonts: &[String], active: usize, output_device: &str, gain: f32, fx: &SynthFxOptions) -> Result<Self, String> {
         let host = cpal::default_host();
         let device = if output_device.is_empty() {
             host.default_output_device().ok_or_else(|| "Aucun haut-parleur détecté".to_string())?
@@ -558,17 +676,19 @@ impl SynthAudio {
             return Err(format!("Format audio non supporté: {sample_format:?}"));
         }
 
-        let fluid = create_fluid(soundfonts, active, sample_rate)?;
+        let fluid = create_fluid(soundfonts, active, sample_rate, fx)?;
         let active = fluid.active;
-        let player = Player::new(fluid, sample_rate, gain);
+        let player = Player::new(fluid, sample_rate, gain, *fx);
         let rb = HeapRb::<AudioCommand>::new(512);
         let (producer, mut consumer) = rb.split();
         let producer = Arc::new(Mutex::new(producer));
 
         let mut player = player;
-        // Applique dès l'ouverture le gain enregistré (create_fluid ne met
-        // que le défaut 5.0, pas la valeur restaurée de la config).
+        // Applique dès l'ouverture le gain et les effets enregistrés
+        // (create_fluid ne met que les valeurs des réglages `synth.*` ; le
+        // type de chorus, sans réglage équivalent, n'y passe pas).
         player.apply_gain();
+        player.apply_fx(fx);
         let err_fn = |err| eprintln!("Erreur du flux audio de sortie: {err}");
 
         macro_rules! build {
@@ -618,6 +738,7 @@ impl SynthAudio {
             active,
             output_device: output_device.to_string(),
             gain,
+            fx: fx.clamped(),
         })
     }
 
@@ -661,6 +782,68 @@ impl SynthAudio {
             let _ = p.try_push(AudioCommand::SetGain(gain));
         }
     }
+    pub fn set_fx_options(&self, fx: SynthFxOptions) {
+        if let Ok(mut p) = self.producer.lock() {
+            let _ = p.try_push(AudioCommand::SetFxOptions(fx));
+        }
+    }
+}
+
+#[cfg(test)]
+mod fx_tests {
+    use super::*;
+
+    fn test_soundfont() -> Option<String> {
+        crate::storage::DEFAULT_SOUNDFONTS
+            .iter()
+            .find(|path| Path::new(path).is_file())
+            .map(|path| path.to_string())
+    }
+
+    /// Les options d'effets doivent réellement atteindre le moteur
+    /// FluidSynth (réglages `synth.*` à la création, setters ensuite).
+    #[test]
+    fn fx_options_reach_the_fluidsynth_engine() {
+        let Some(sf) = test_soundfont() else {
+            eprintln!("aucun SoundFont de test, test ignoré");
+            return;
+        };
+        let fx = SynthFxOptions {
+            reverb_on: true,
+            reverb_room_size: 0.7,
+            chorus_on: true,
+            chorus_nr: 7,
+            chorus_type: 1,
+            polyphony: 128,
+            ..SynthFxOptions::default()
+        };
+        let fluid = create_fluid(&[sf], 0, 48_000, &fx).expect("création du moteur FluidSynth");
+        let mut player = Player::new(fluid, 48_000, DEFAULT_GAIN, fx);
+        unsafe {
+            let s = player.fluid.synth;
+            assert!((fluid_synth_get_reverb_roomsize(s) - 0.7).abs() < 1e-6);
+            assert_eq!(fluid_synth_get_chorus_nr(s), 7);
+            assert_eq!(fluid_synth_get_polyphony(s), 128);
+        }
+
+        // Modification à chaud : les setters temps réel (fx_group -1)
+        // doivent aussi être pris en compte.
+        player.apply(AudioCommand::SetFxOptions(SynthFxOptions {
+            reverb_room_size: 0.25,
+            chorus_nr: 2,
+            chorus_type: 1,
+            polyphony: 32,
+            ..fx
+        }));
+        unsafe {
+            let s = player.fluid.synth;
+            assert!((fluid_synth_get_reverb_roomsize(s) - 0.25).abs() < 1e-6);
+            assert_eq!(fluid_synth_get_chorus_nr(s), 2);
+            assert_eq!(fluid_synth_get_chorus_type(s), 1);
+            assert_eq!(fluid_synth_get_polyphony(s), 32);
+        }
+    }
+
 }
 
 pub fn send_local_control(port_id: &str, enabled: bool) -> Result<String, String> {

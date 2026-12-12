@@ -41,6 +41,7 @@ ApplicationWindow {
     palette.mid: border
     palette.dark: bg
 
+    property int currentTab: 0
     property var instruments: []
     readonly property var instrumentNames: instruments.map(function (item) {
         return item.name
@@ -205,392 +206,598 @@ ApplicationWindow {
         }
     }
 
-    Flickable {
-        anchors.fill: parent
-        contentWidth: width
-        contentHeight: mainColumn.implicitHeight + 40
-        clip: true
-        boundsBehavior: Flickable.StopAtBounds
+    // ── Onglets ────────────────────────────────────────────────────────
+    component TabButton: Rectangle {
+        id: tabButton
+        property alias text: tabLabel.text
+        property bool selected: false
+        signal clicked()
+        implicitWidth: tabLabel.implicitWidth + 36
+        implicitHeight: 42
+        radius: height / 2
+        color: tabButton.selected ? root.accent : root.surfaceAlt
+        border.width: tabButton.selected ? 0 : 1
+        border.color: root.border
+        Text {
+            id: tabLabel
+            anchors.centerIn: parent
+            color: tabButton.selected ? root.accentText : root.text
+            font.pixelSize: 14
+            font.bold: true
+        }
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: tabButton.clicked()
+        }
+    }
 
+    component FxSliderRow: RowLayout {
+        id: fxRow
+        property string label: ""
+        property real from: 0
+        property real to: 1
+        property real stepSize: 0
+        property var snapMode: 0
+        property real value: 0
+        property int decimals: 2
+        signal slid(real value)
+        spacing: 10
+        FieldLabel { text: fxRow.label; Layout.preferredWidth: 118 }
+        StyledSlider {
+            Layout.fillWidth: true
+            from: fxRow.from
+            to: fxRow.to
+            stepSize: fxRow.stepSize
+            snapMode: fxRow.snapMode
+            value: fxRow.value
+            onMoved: fxRow.slid(value)
+        }
+        Text {
+            text: fxRow.value.toFixed(fxRow.decimals)
+            color: root.text
+            font.pixelSize: 12
+            horizontalAlignment: Text.AlignRight
+            Layout.preferredWidth: 48
+        }
+    }
+
+    component FxSwitchRow: RowLayout {
+        id: fxSwitchRow
+        property string label: ""
+        property string hint: ""
+        property bool checked: false
+        signal toggledFx(bool checked)
+        spacing: 12
         ColumnLayout {
-            id: mainColumn
-            x: 16
-            y: 4
-            width: parent.width - 32
-            spacing: 12
-
-            // ── En-tête ────────────────────────────────────────────────
-            ColumnLayout {
-                Layout.fillWidth: true
-                Layout.topMargin: 14
-                spacing: 3
-
-                Text {
-                    text: "qfluidsynth-mobile"
-                    color: root.text
-                    font.pixelSize: 28
-                    font.bold: true
-                }
-
-                Text {
-                    text: "Contrôleur de clavier MIDI · FluidSynth"
-                    color: root.muted
-                    font.pixelSize: 13
-                }
-
-                Text {
-                    Layout.fillWidth: true
-                    text: controller.midi_input !== ""
-                        ? "Entrée MIDI connectée — les notes du clavier sont synthétisées par l'ordinateur."
-                        : "Aucun clavier sélectionné : choisissez votre clavier MIDI USB ci-dessous."
-                    color: controller.midi_input !== "" ? root.accent : root.warning
-                    font.pixelSize: 12
-                    wrapMode: Text.WordWrap
-                }
-            }
-
-            // ── Clavier MIDI ───────────────────────────────────────────
-            Card {
-                implicitHeight: midiColumn.implicitHeight + 32
-
-                ColumnLayout {
-                    id: midiColumn
-                    anchors.fill: parent
-                    anchors.margins: 16
-                    spacing: 10
-
-                    SectionTitle { text: "Clavier MIDI (USB)" }
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: "Périphérique d'entrée ALSA sequencer lu en temps réel : notes, vélocité et changements de programme vers FluidSynth."
-                        color: root.muted
-                        font.pixelSize: 12
-                        wrapMode: Text.WordWrap
-                    }
-
-                    FieldLabel { text: "Entrée MIDI" }
-
-                    StyledCombo {
-                        Layout.fillWidth: true
-                        textRole: "label"
-                        valueRole: "id"
-                        model: root.midiInputs
-                        currentIndex: root.midiIndex()
-                        onActivated: controller.apply_midi_input(currentValue)
-                    }
-
-                    Text {
-                        visible: root.midiInputs.length === 0
-                        Layout.fillWidth: true
-                        text: "Aucune entrée MIDI détectée. Branchez le clavier USB, puis « Rafraîchir »."
-                        color: root.warning
-                        font.pixelSize: 12
-                        wrapMode: Text.WordWrap
-                    }
-
-                    ActionButton {
-                        text: "Rafraîchir les périphériques"
-                        compact: true
-                        onClicked: controller.refresh_devices()
-                    }
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        height: 1
-                        color: root.border
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 12
-
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            spacing: 2
-
-                            Text {
-                                text: "Local control"
-                                color: root.text
-                                font.pixelSize: 15
-                                font.bold: true
-                            }
-
-                            Text {
-                                Layout.fillWidth: true
-                                text: " Désactivé : le son interne du clavier est coupé, seul FluidSynth sonne. Activé : le clavier garde son son direct. Envoi CC 122 (B0 7A 00 / 7F) via abonnement ALSA, repli RawMIDI hw:N,0,0 / amidi — le statut confirme la cible réellement touchée."
-                                color: root.muted
-                                font.pixelSize: 12
-                                wrapMode: Text.WordWrap
-                            }
-                        }
-
-                        Switch {
-                            checked: controller.local_control
-                            onToggled: controller.apply_local_control(checked)
-                        }
-                    }
-                }
-            }
-
-            // ── Sortie audio ───────────────────────────────────────────
-            Card {
-                implicitHeight: outputColumn.implicitHeight + 32
-
-                ColumnLayout {
-                    id: outputColumn
-                    anchors.fill: parent
-                    anchors.margins: 16
-                    spacing: 10
-
-                    SectionTitle { text: "Sortie audio" }
-
-                    FieldLabel { text: "Périphérique de sortie" }
-
-                    StyledCombo {
-                        Layout.fillWidth: true
-                        model: root.outputDevices
-                        currentIndex: Math.max(0, root.outputDevices.indexOf(controller.output_device))
-                        onActivated: controller.apply_output_device(currentText)
-                    }
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: "Vide = sortie par défaut du système (PipeWire / PulseAudio / ALSA). Défauts alignés sur pw-jack fluidsynth : 48 kHz, gain 5, latence PipeWire 128/48000 (PIPEWIRE_LATENCY)."
-                        color: root.muted
-                        font.pixelSize: 12
-                        wrapMode: Text.WordWrap
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 12
-
-                        FieldLabel { text: "Gain" }
-
-                        StyledSlider {
-                            id: gainSlider
-                            Layout.fillWidth: true
-                            from: 0.0
-                            to: 10.0
-                            value: controller.gain
-                            onMoved: controller.apply_gain_value(value)
-                        }
-
-                        Text {
-                            text: gainSlider.value.toFixed(1)
-                            color: root.text
-                            font.pixelSize: 12
-                            horizontalAlignment: Text.AlignRight
-                            Layout.preferredWidth: 44
-                        }
-                    }
-                }
-            }
-
-            // ── SoundFonts ─────────────────────────────────────────────
-            Card {
-                implicitHeight: soundfontColumn.implicitHeight + 32
-
-                ColumnLayout {
-                    id: soundfontColumn
-                    anchors.fill: parent
-                    anchors.margins: 16
-                    spacing: 10
-
-                    SectionTitle { text: "SoundFonts" }
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: "Fichiers .sf2 / .sf3 chargés dans FluidSynth. Le SoundFont actif fournit les instruments du clavier."
-                        color: root.muted
-                        font.pixelSize: 12
-                        wrapMode: Text.WordWrap
-                    }
-
-                    FieldLabel { text: "SoundFont actif" }
-
-                    StyledCombo {
-                        id: sfCombo
-                        Layout.fillWidth: true
-                        model: root.soundfonts
-                        currentIndex: controller.active_soundfont
-                        onActivated: controller.apply_active_soundfont(index)
-                        contentItem: Text {
-                            leftPadding: 14
-                            rightPadding: 30
-                            text: sfCombo.currentIndex >= 0 && sfCombo.currentIndex < root.soundfonts.length ? root.baseName(root.soundfonts[sfCombo.currentIndex]) : ""
-                            color: root.text
-                            font.pixelSize: 14
-                            verticalAlignment: Text.AlignVCenter
-                            elide: Text.ElideRight
-                        }
-                    }
-
-                    Repeater {
-                        model: root.soundfonts
-
-                        RowLayout {
-                            required property int index
-                            required property string modelData
-                            Layout.fillWidth: true
-                            spacing: 8
-
-                            Rectangle {
-                                width: 9
-                                height: 9
-                                radius: 5
-                                color: index === controller.active_soundfont ? root.accent : root.border
-                            }
-
-                            Text {
-                                Layout.fillWidth: true
-                                text: root.baseName(modelData)
-                                color: index === controller.active_soundfont ? root.text : root.muted
-                                font.pixelSize: 13
-                                elide: Text.ElideRight
-                            }
-
-                            ActionButton {
-                                text: "Utiliser"
-                                compact: true
-                                visible: index !== controller.active_soundfont
-                                onClicked: controller.apply_active_soundfont(index)
-                            }
-
-                            ActionButton {
-                                text: "Retirer"
-                                compact: true
-                                danger: true
-                                enabled: root.soundfonts.length > 1
-                                onClicked: controller.remove_soundfont(index)
-                            }
-                        }
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 10
-
-                        ActionButton {
-                            text: "Ajouter un SoundFont…"
-                            compact: true
-                            Layout.fillWidth: true
-                            onClicked: soundfontDialog.open()
-                        }
-
-                        RowLayout {
-                            spacing: 6
-
-                            Rectangle {
-                                width: 9
-                                height: 9
-                                radius: 5
-                                color: controller.soundfont_ok ? root.accent : root.danger
-                            }
-
-                            Text {
-                                text: controller.soundfont_ok ? "Chargeable" : "Invalide"
-                                color: controller.soundfont_ok ? root.muted : root.danger
-                                font.pixelSize: 12
-                            }
-                        }
-                    }
-
-                    TextField {
-                        Layout.fillWidth: true
-                        text: controller.soundfont_path
-                        color: root.text
-                        placeholderText: "Chemin d'un fichier .sf2 / .sf3"
-                        placeholderTextColor: root.muted
-                        font.pixelSize: 13
-                        selectByMouse: true
-                        leftPadding: 12
-                        rightPadding: 12
-                        onEditingFinished: controller.set_soundfont(text)
-                        background: Rectangle {
-                            implicitHeight: 44
-                            radius: 12
-                            color: root.field
-                            border.width: 1
-                            border.color: parent.activeFocus ? root.accent : root.border
-                        }
-                    }
-                }
-            }
-
-            // ── Instrument ─────────────────────────────────────────────
-            Card {
-                implicitHeight: instrumentColumn.implicitHeight + 32
-
-                ColumnLayout {
-                    id: instrumentColumn
-                    anchors.fill: parent
-                    anchors.margins: 16
-                    spacing: 12
-
-                    SectionTitle { text: "Instrument" }
-
-                    Text {
-                        text: "Programme General MIDI par défaut (canal 0)"
-                        color: root.muted
-                        font.pixelSize: 12
-                    }
-
-                    StyledCombo {
-                        Layout.fillWidth: true
-                        model: root.instrumentNames
-                        currentIndex: root.indexOfProgram(controller.program)
-                        onActivated: function (index) {
-                            if (index >= 0 && index < root.instruments.length)
-                                controller.choose_program(root.instruments[index].program)
-                        }
-                    }
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: "Un changement de programme envoyé par le clavier reste prioritaire pendant la session."
-                        color: root.muted
-                        font.pixelSize: 12
-                        wrapMode: Text.WordWrap
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 10
-
-                        ActionButton {
-                            Layout.fillWidth: true
-                            text: "Tester l'instrument"
-                            primary: true
-                            onClicked: controller.play_preview()
-                        }
-
-                        ActionButton {
-                            Layout.fillWidth: true
-                            text: "Arrêter"
-                            onClicked: controller.stop_preview()
-                        }
-                    }
-                }
-            }
-
+            Layout.fillWidth: true
+            spacing: 2
+            Text { text: fxSwitchRow.label; color: root.text; font.pixelSize: 15; font.bold: true }
             Text {
+                visible: fxSwitchRow.hint !== ""
                 Layout.fillWidth: true
-                Layout.topMargin: 4
-                text: controller.status_text
+                text: fxSwitchRow.hint
                 color: root.muted
                 font.pixelSize: 12
                 wrapMode: Text.WordWrap
             }
+        }
+        Switch {
+            checked: fxSwitchRow.checked
+            onToggled: fxSwitchRow.toggledFx(checked)
+        }
+    }
+
+    // ── En-tête + onglets ──────────────────────────────────────────────
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.margins: 16
+        spacing: 12
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.topMargin: 6
+            spacing: 3
+
+            Text {
+                text: "qfluidsynth-mobile"
+                color: root.text
+                font.pixelSize: 28
+                font.bold: true
+            }
+
+            Text {
+                text: "Contrôleur de clavier MIDI · FluidSynth"
+                color: root.muted
+                font.pixelSize: 13
+            }
 
             Text {
                 Layout.fillWidth: true
-                text: "qfluidsynth-mobile 0.1 · FluidSynth + CPAL + ALSA"
-                color: root.border
-                font.pixelSize: 11
-                horizontalAlignment: Text.AlignHCenter
+                text: controller.midi_input !== ""
+                    ? "Entrée MIDI connectée — les notes du clavier sont synthétisées par l'ordinateur."
+                    : "Aucun clavier sélectionné : choisissez votre clavier MIDI USB ci-dessous."
+                color: controller.midi_input !== "" ? root.accent : root.warning
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
             }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 10
+            TabButton { text: "Clavier MIDI"; selected: root.currentTab === 0; onClicked: root.currentTab = 0 }
+            TabButton { text: "FluidSynth"; selected: root.currentTab === 1; onClicked: root.currentTab = 1 }
+        }
+
+        StackLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            currentIndex: root.currentTab
+
+            // ── Onglet 0 : clavier MIDI (page existante) ─────────────
+            Flickable {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: width
+                contentHeight: midiPage.implicitHeight + 24
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+
+                ColumnLayout {
+                    id: midiPage
+                    x: 0
+                    y: 4
+                    width: parent.width
+                    spacing: 12
+
+                    // ── Clavier MIDI ───────────────────────────────────────────
+                    Card {
+                        implicitHeight: midiColumn.implicitHeight + 32
+
+                        ColumnLayout {
+                            id: midiColumn
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 10
+
+                            SectionTitle { text: "Clavier MIDI (USB)" }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Périphérique d'entrée ALSA sequencer lu en temps réel : notes, vélocité et changements de programme vers FluidSynth."
+                                color: root.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+
+                            FieldLabel { text: "Entrée MIDI" }
+
+                            StyledCombo {
+                                Layout.fillWidth: true
+                                textRole: "label"
+                                valueRole: "id"
+                                model: root.midiInputs
+                                currentIndex: root.midiIndex()
+                                onActivated: controller.apply_midi_input(currentValue)
+                            }
+
+                            Text {
+                                visible: root.midiInputs.length === 0
+                                Layout.fillWidth: true
+                                text: "Aucune entrée MIDI détectée. Branchez le clavier USB, puis « Rafraîchir »."
+                                color: root.warning
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+
+                            ActionButton {
+                                text: "Rafraîchir les périphériques"
+                                compact: true
+                                onClicked: controller.refresh_devices()
+                            }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                height: 1
+                                color: root.border
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 12
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 2
+
+                                    Text {
+                                        text: "Local control"
+                                        color: root.text
+                                        font.pixelSize: 15
+                                        font.bold: true
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: " Désactivé par défaut : le son interne du clavier est coupé, seul FluidSynth sonne. Activé : le clavier garde son son direct. Envoi CC 122 (B0 7A 00 / 7F) via abonnement ALSA, repli RawMIDI hw:N,0,0 / amidi — le statut confirme la cible réellement touchée."
+                                        color: root.muted
+                                        font.pixelSize: 12
+                                        wrapMode: Text.WordWrap
+                                    }
+                                }
+
+                                Switch {
+                                    checked: controller.local_control
+                                    onToggled: controller.apply_local_control(checked)
+                                }
+                            }
+                        }
+                    }
+
+                    // ── Sortie audio ───────────────────────────────────────────
+                    Card {
+                        implicitHeight: outputColumn.implicitHeight + 32
+
+                        ColumnLayout {
+                            id: outputColumn
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 10
+
+                            SectionTitle { text: "Sortie audio" }
+
+                            FieldLabel { text: "Périphérique de sortie" }
+
+                            StyledCombo {
+                                Layout.fillWidth: true
+                                model: root.outputDevices
+                                currentIndex: Math.max(0, root.outputDevices.indexOf(controller.output_device))
+                                onActivated: controller.apply_output_device(currentText)
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Vide = sortie par défaut du système (PipeWire / PulseAudio / ALSA). Défauts alignés sur pw-jack fluidsynth : 48 kHz, gain 5, latence PipeWire 128/48000 (PIPEWIRE_LATENCY)."
+                                color: root.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 12
+
+                                FieldLabel { text: "Gain" }
+
+                                StyledSlider {
+                                    id: gainSlider
+                                    Layout.fillWidth: true
+                                    from: 0.0
+                                    to: 10.0
+                                    value: controller.gain
+                                    onMoved: controller.apply_gain_value(value)
+                                }
+
+                                Text {
+                                    text: gainSlider.value.toFixed(1)
+                                    color: root.text
+                                    font.pixelSize: 12
+                                    horizontalAlignment: Text.AlignRight
+                                    Layout.preferredWidth: 44
+                                }
+                            }
+                        }
+                    }
+
+                    // ── SoundFonts ─────────────────────────────────────────────
+                    Card {
+                        implicitHeight: soundfontColumn.implicitHeight + 32
+
+                        ColumnLayout {
+                            id: soundfontColumn
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 10
+
+                            SectionTitle { text: "SoundFonts" }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Fichiers .sf2 / .sf3 chargés dans FluidSynth. Le SoundFont actif fournit les instruments du clavier."
+                                color: root.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+
+                            FieldLabel { text: "SoundFont actif" }
+
+                            StyledCombo {
+                                id: sfCombo
+                                Layout.fillWidth: true
+                                model: root.soundfonts
+                                currentIndex: controller.active_soundfont
+                                onActivated: controller.apply_active_soundfont(index)
+                                contentItem: Text {
+                                    leftPadding: 14
+                                    rightPadding: 30
+                                    text: sfCombo.currentIndex >= 0 && sfCombo.currentIndex < root.soundfonts.length ? root.baseName(root.soundfonts[sfCombo.currentIndex]) : ""
+                                    color: root.text
+                                    font.pixelSize: 14
+                                    verticalAlignment: Text.AlignVCenter
+                                    elide: Text.ElideRight
+                                }
+                            }
+
+                            Repeater {
+                                model: root.soundfonts
+
+                                RowLayout {
+                                    required property int index
+                                    required property string modelData
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    Rectangle {
+                                        width: 9
+                                        height: 9
+                                        radius: 5
+                                        color: index === controller.active_soundfont ? root.accent : root.border
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: root.baseName(modelData)
+                                        color: index === controller.active_soundfont ? root.text : root.muted
+                                        font.pixelSize: 13
+                                        elide: Text.ElideRight
+                                    }
+
+                                    ActionButton {
+                                        text: "Utiliser"
+                                        compact: true
+                                        visible: index !== controller.active_soundfont
+                                        onClicked: controller.apply_active_soundfont(index)
+                                    }
+
+                                    ActionButton {
+                                        text: "Retirer"
+                                        compact: true
+                                        danger: true
+                                        enabled: root.soundfonts.length > 1
+                                        onClicked: controller.remove_soundfont(index)
+                                    }
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+
+                                ActionButton {
+                                    text: "Ajouter un SoundFont…"
+                                    compact: true
+                                    Layout.fillWidth: true
+                                    onClicked: soundfontDialog.open()
+                                }
+
+                                RowLayout {
+                                    spacing: 6
+
+                                    Rectangle {
+                                        width: 9
+                                        height: 9
+                                        radius: 5
+                                        color: controller.soundfont_ok ? root.accent : root.danger
+                                    }
+
+                                    Text {
+                                        text: controller.soundfont_ok ? "Chargeable" : "Invalide"
+                                        color: controller.soundfont_ok ? root.muted : root.danger
+                                        font.pixelSize: 12
+                                    }
+                                }
+                            }
+
+                            TextField {
+                                Layout.fillWidth: true
+                                text: controller.soundfont_path
+                                color: root.text
+                                placeholderText: "Chemin d'un fichier .sf2 / .sf3"
+                                placeholderTextColor: root.muted
+                                font.pixelSize: 13
+                                selectByMouse: true
+                                leftPadding: 12
+                                rightPadding: 12
+                                onEditingFinished: controller.set_soundfont(text)
+                                background: Rectangle {
+                                    implicitHeight: 44
+                                    radius: 12
+                                    color: root.field
+                                    border.width: 1
+                                    border.color: parent.activeFocus ? root.accent : root.border
+                                }
+                            }
+                        }
+                    }
+
+                    // ── Instrument ─────────────────────────────────────────────
+                    Card {
+                        implicitHeight: instrumentColumn.implicitHeight + 32
+
+                        ColumnLayout {
+                            id: instrumentColumn
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 12
+
+                            SectionTitle { text: "Instrument" }
+
+                            Text {
+                                text: "Programme General MIDI par défaut (canal 0)"
+                                color: root.muted
+                                font.pixelSize: 12
+                            }
+
+                            StyledCombo {
+                                Layout.fillWidth: true
+                                model: root.instrumentNames
+                                currentIndex: root.indexOfProgram(controller.program)
+                                onActivated: function (index) {
+                                    if (index >= 0 && index < root.instruments.length)
+                                        controller.choose_program(root.instruments[index].program)
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Un changement de programme envoyé par le clavier reste prioritaire pendant la session."
+                                color: root.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+
+                                ActionButton {
+                                    Layout.fillWidth: true
+                                    text: "Tester l'instrument"
+                                    primary: true
+                                    onClicked: controller.play_preview()
+                                }
+
+                                ActionButton {
+                                    Layout.fillWidth: true
+                                    text: "Arrêter"
+                                    onClicked: controller.stop_preview()
+                                }
+                            }
+                        }
+                    }
+
+                            }
+                        }
+
+            // ── Onglet 1 : FluidSynth (effets + paramètres, façon qsynth) ──
+            Flickable {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: width
+                contentHeight: fxPage.implicitHeight + 24
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+
+                ColumnLayout {
+                    id: fxPage
+                    x: 0
+                    y: 4
+                    width: parent.width
+                    spacing: 12
+
+                    Card {
+                        implicitHeight: fxReverbColumn.implicitHeight + 32
+                        ColumnLayout {
+                            id: fxReverbColumn
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 10
+                            SectionTitle { text: "Réverbération" }
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Effet temps réel FluidSynth (synth.reverb.*). Coupé par défaut : activez-le pour entendre la réverbération du synthétiseur."
+                                color: root.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+                            FxSwitchRow {
+                                Layout.fillWidth: true
+                                label: "Réverbération activée"
+                                checked: controller.reverb_on
+                                onToggledFx: function (checked) { controller.reverb_on = checked; controller.apply_fx_options() }
+                            }
+                            FxSliderRow { label: "Taille de la pièce"; from: 0; to: 1; value: controller.reverb_room_size; decimals: 2; onSlid: function (v) { controller.reverb_room_size = v; controller.apply_fx_options() } }
+                            FxSliderRow { label: "Amortissement"; from: 0; to: 1; value: controller.reverb_damp; decimals: 2; onSlid: function (v) { controller.reverb_damp = v; controller.apply_fx_options() } }
+                            FxSliderRow { label: "Niveau"; from: 0; to: 1; value: controller.reverb_level; decimals: 2; onSlid: function (v) { controller.reverb_level = v; controller.apply_fx_options() } }
+                            FxSliderRow { label: "Largeur stéréo"; from: 0; to: 100; value: controller.reverb_width; decimals: 1; onSlid: function (v) { controller.reverb_width = v; controller.apply_fx_options() } }
+                        }
+                    }
+
+                    Card {
+                        implicitHeight: fxChorusColumn.implicitHeight + 32
+                        ColumnLayout {
+                            id: fxChorusColumn
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 10
+                            SectionTitle { text: "Chorus" }
+                            FxSwitchRow {
+                                Layout.fillWidth: true
+                                label: "Chorus activé"
+                                checked: controller.chorus_on
+                                onToggledFx: function (checked) { controller.chorus_on = checked; controller.apply_fx_options() }
+                            }
+                            FxSliderRow { label: "Voix"; from: 0; to: 99; stepSize: 1; snapMode: Slider.SnapAlways; value: controller.chorus_nr; decimals: 0; onSlid: function (v) { controller.chorus_nr = Math.round(v); controller.apply_fx_options() } }
+                            FxSliderRow { label: "Niveau"; from: 0; to: 10; value: controller.chorus_level; decimals: 2; onSlid: function (v) { controller.chorus_level = v; controller.apply_fx_options() } }
+                            FxSliderRow { label: "Vitesse (Hz)"; from: 0.1; to: 5; value: controller.chorus_speed; decimals: 2; onSlid: function (v) { controller.chorus_speed = v; controller.apply_fx_options() } }
+                            FxSliderRow { label: "Profondeur"; from: 0; to: 256; value: controller.chorus_depth; decimals: 2; onSlid: function (v) { controller.chorus_depth = v; controller.apply_fx_options() } }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+                                FieldLabel { text: "Type de modulation"; Layout.preferredWidth: 118 }
+                                StyledCombo {
+                                    Layout.fillWidth: true
+                                    model: ["Sinusoïde", "Triangle"]
+                                    currentIndex: controller.chorus_type
+                                    onActivated: function (index) { controller.chorus_type = index; controller.apply_fx_options() }
+                                }
+                            }
+                        }
+                    }
+
+                    Card {
+                        implicitHeight: fxSynthColumn.implicitHeight + 32
+                        ColumnLayout {
+                            id: fxSynthColumn
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 10
+                            SectionTitle { text: "Synthétiseur" }
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Paramètres globaux FluidSynth, appliqués en temps réel (façon qsynth). Le gain et la sortie audio restent dans l'onglet « Clavier MIDI »."
+                                color: root.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+                            FxSliderRow { label: "Polyphonie"; from: 1; to: 1024; stepSize: 1; snapMode: Slider.SnapAlways; value: controller.polyphony; decimals: 0; onSlid: function (v) { controller.polyphony = Math.round(v); controller.apply_fx_options() } }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+                                ActionButton { text: "Tester l'instrument"; primary: true; Layout.fillWidth: true; onClicked: controller.play_preview() }
+                                ActionButton { text: "Arrêter"; Layout.fillWidth: true; onClicked: controller.stop_preview() }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Text {
+            Layout.fillWidth: true
+            text: controller.status_text
+            color: root.muted
+            font.pixelSize: 12
+            wrapMode: Text.WordWrap
+        }
+
+        Text {
+            Layout.fillWidth: true
+            text: "qfluidsynth-mobile 0.1 · FluidSynth + CPAL + ALSA"
+            color: root.border
+            font.pixelSize: 11
+            horizontalAlignment: Text.AlignHCenter
         }
     }
 

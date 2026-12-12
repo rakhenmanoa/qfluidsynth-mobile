@@ -11,7 +11,8 @@ sortie audio choisie.
 - **Entrée MIDI** : sélection du périphérique d'entrée ALSA (clavier USB…),
   notes on/off avec vélocité, changements de programme et all-notes-off
   transmis à FluidSynth.
-- **Local control on/off** : envoi du CC 122 (`B0 7A 00` = Off, `B0 7A 7F` = On) au clavier via un abonnement ALSA sequencer au port writable du clavier, avec repli RawMIDI `hw:N,0,0` puis `amidi -p hw:N,0,0 -S "B0 7A xx"`. Désactivé, le son direct du clavier est coupé et seul l'ordinateur sonne ; activé, le clavier garde son son interne. Le statut confirme la cible réellement touchée (ex. `Local Off envoyé à Yamaha (hw:1,0,0) …`).
+- **Local control on/off** (désactivé par défaut, activable dans l'application) : envoi du CC 122 (`B0 7A 00` = Off, `B0 7A 7F` = On) au clavier via un abonnement ALSA sequencer au port writable du clavier, avec repli RawMIDI `hw:N,0,0` puis `amidi -p hw:N,0,0 -S "B0 7A xx"`. Désactivé, le son direct du clavier est coupé et seul l'ordinateur sonne ; activé, le clavier garde son son interne. Le statut confirme la cible réellement touchée (ex. `Local Off envoyé à Yamaha (hw:1,0,0) …`).
+- **Onglet FluidSynth (façon qsynth)** : réglages temps réel du synthétiseur — réverbération (`synth.reverb.*` : activation, taille de la pièce, amortissement, niveau, largeur stéréo) et chorus (`synth.chorus.*` : activation, nombre de voix, niveau, vitesse, profondeur, type sinusoïde/triangle), plus la polyphonie. Les effets sont coupés par défaut (comme `-R 0 -C 0`) ; chaque modification est appliquée immédiatement au moteur en cours de lecture et sauvegardée dans la configuration.
   Repérage du port Yamaha : `amidi -l` puis `amidi -p hw:1,0,0 -S "B0 7A 00"` (Local Off) / `"B0 7A 7F"` (Local On), en remplaçant `hw:1,0,0` par le port indiqué par `amidi -l`.
 - **SoundFonts** : chargement de plusieurs fichiers `.sf2` / `.sf3` (sélecteur
   de fichiers ou chemin), validation immédiate, choix du SoundFont actif et
@@ -85,8 +86,13 @@ fonctionne, mais pas celle lancée par `makepkg`.
 1. **Clavier MIDI (USB)** : branchez le clavier, cliquez sur
    **Rafraîchir les périphériques**, puis choisissez l'entrée dans la liste.
    La connexion est relancée automatiquement au démarrage si elle était
-   enregistrée. **Local control** désactivé coupe le son direct du clavier :
-   les touches ne font sonner que l'ordinateur.
+   enregistrée. **Local control** est désactivé par
+   défaut (seul l'ordinateur sonne, pas de double son) ; activez-le
+   dans le panneau pour garder le son direct du clavier en plus de l'ordinateur.
+5. **Onglet « FluidSynth »** : activez et réglez la réverbération et le chorus
+   en temps réel, et la polyphonie ; les valeurs sont sauvegardées et
+   réappliquées au prochain démarrage. **Tester l'instrument** y vérifie
+   le rendu avec les effets.
 2. **Sortie audio** : choisissez le périphérique de sortie et réglez le
    **Gain**.
 3. **SoundFonts** : **Ajouter un SoundFont…**, choisissez le SoundFont actif

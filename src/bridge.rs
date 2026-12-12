@@ -21,6 +21,18 @@ pub mod qobject {
         #[qproperty(QString, output_devices_json)]
         #[qproperty(QString, midi_inputs_json)]
         #[qproperty(QString, soundfonts_json)]
+        #[qproperty(bool, reverb_on)]
+        #[qproperty(f32, reverb_room_size)]
+        #[qproperty(f32, reverb_damp)]
+        #[qproperty(f32, reverb_level)]
+        #[qproperty(f32, reverb_width)]
+        #[qproperty(bool, chorus_on)]
+        #[qproperty(i32, chorus_nr)]
+        #[qproperty(f32, chorus_level)]
+        #[qproperty(f32, chorus_speed)]
+        #[qproperty(f32, chorus_depth)]
+        #[qproperty(i32, chorus_type)]
+        #[qproperty(i32, polyphony)]
         type MidiController = super::MidiControllerRust;
 
         #[qinvokable]
@@ -62,12 +74,17 @@ pub mod qobject {
         #[qinvokable]
         fn apply_local_control(self: Pin<&mut MidiController>, enabled: bool);
 
+        #[qinvokable]
+        fn apply_fx_options(self: Pin<&mut MidiController>);
+
     }
 
     impl cxx_qt::Threading for MidiController {}
 }
 
-use crate::audio::{AudioCommand, SynthAudio, list_midi_inputs, list_output_devices};
+use crate::audio::{
+    AudioCommand, SynthAudio, SynthFxOptions, list_midi_inputs, list_output_devices,
+};
 use crate::storage::Settings;
 use alsa;
 use cxx_qt::{CxxQtType, Threading};
@@ -139,6 +156,18 @@ pub struct MidiControllerRust {
     output_devices_json: QString,
     midi_inputs_json: QString,
     soundfonts_json: QString,
+    reverb_on: bool,
+    reverb_room_size: f32,
+    reverb_damp: f32,
+    reverb_level: f32,
+    reverb_width: f32,
+    chorus_on: bool,
+    chorus_nr: i32,
+    chorus_level: f32,
+    chorus_speed: f32,
+    chorus_depth: f32,
+    chorus_type: i32,
+    polyphony: i32,
 
     settings: Settings,
     audio: Option<SynthAudio>,
@@ -171,6 +200,18 @@ impl Default for MidiControllerRust {
             output_devices_json: QString::from("[]"),
             midi_inputs_json: QString::from("[]"),
             soundfonts_json: QString::from(&serde_json::to_string(&config.settings.soundfonts).unwrap_or_else(|_| "[]".to_string())),
+            reverb_on: config.settings.fx.reverb_on,
+            reverb_room_size: config.settings.fx.reverb_room_size as f32,
+            reverb_damp: config.settings.fx.reverb_damp as f32,
+            reverb_level: config.settings.fx.reverb_level as f32,
+            reverb_width: config.settings.fx.reverb_width as f32,
+            chorus_on: config.settings.fx.chorus_on,
+            chorus_nr: config.settings.fx.chorus_nr,
+            chorus_level: config.settings.fx.chorus_level as f32,
+            chorus_speed: config.settings.fx.chorus_speed as f32,
+            chorus_depth: config.settings.fx.chorus_depth as f32,
+            chorus_type: config.settings.fx.chorus_type,
+            polyphony: config.settings.fx.polyphony,
             settings: config.settings,
             audio: None,
             midi_stop: None,
@@ -189,6 +230,7 @@ impl MidiControllerRust {
             self.settings.active_soundfont,
             &self.settings.output_device,
             self.settings.gain,
+            &self.settings.fx,
         )?;
         self.audio = Some(audio);
         Ok(())
@@ -502,6 +544,42 @@ impl qobject::MidiController {
             }
         } else {
             self.as_mut().set_status_text(QString::from(&format!("Local control {} enregistré, mais aucun clavier sélectionné : {}", if enabled { "On" } else { "Off" }, crate::audio::describe_yamaha_port())));
+        }
+        self.as_mut().persist();
+    }
+
+    pub fn apply_fx_options(mut self: Pin<&mut Self>) {
+        let fx = SynthFxOptions {
+            reverb_on: self.rust().reverb_on,
+            reverb_room_size: self.rust().reverb_room_size as f64,
+            reverb_damp: self.rust().reverb_damp as f64,
+            reverb_level: self.rust().reverb_level as f64,
+            reverb_width: self.rust().reverb_width as f64,
+            chorus_on: self.rust().chorus_on,
+            chorus_nr: self.rust().chorus_nr,
+            chorus_level: self.rust().chorus_level as f64,
+            chorus_speed: self.rust().chorus_speed as f64,
+            chorus_depth: self.rust().chorus_depth as f64,
+            chorus_type: self.rust().chorus_type,
+            polyphony: self.rust().polyphony,
+        }
+        .clamped();
+        self.as_mut().rust_mut().settings.fx = fx;
+        // Reflète les bornes FluidSynth dans les propriétés QML.
+        self.as_mut().set_reverb_on(fx.reverb_on);
+        self.as_mut().set_reverb_room_size(fx.reverb_room_size as f32);
+        self.as_mut().set_reverb_damp(fx.reverb_damp as f32);
+        self.as_mut().set_reverb_level(fx.reverb_level as f32);
+        self.as_mut().set_reverb_width(fx.reverb_width as f32);
+        self.as_mut().set_chorus_on(fx.chorus_on);
+        self.as_mut().set_chorus_nr(fx.chorus_nr);
+        self.as_mut().set_chorus_level(fx.chorus_level as f32);
+        self.as_mut().set_chorus_speed(fx.chorus_speed as f32);
+        self.as_mut().set_chorus_depth(fx.chorus_depth as f32);
+        self.as_mut().set_chorus_type(fx.chorus_type);
+        self.as_mut().set_polyphony(fx.polyphony);
+        if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
+            audio.set_fx_options(fx);
         }
         self.as_mut().persist();
     }

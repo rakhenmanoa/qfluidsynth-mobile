@@ -36,6 +36,9 @@ pub struct Settings {
     #[serde(default = "default_local_control")]
     pub local_control: bool,
     pub program: u8,
+    /// Options FluidSynth temps réel (onglet « FluidSynth »).
+    #[serde(default)]
+    pub fx: crate::audio::SynthFxOptions,
 }
 
 fn default_gain() -> f32 {
@@ -44,7 +47,11 @@ fn default_gain() -> f32 {
 }
 
 fn default_local_control() -> bool {
-    true
+    // Désactivé par défaut : dès la première connexion, seul
+    // l'ordinateur sonne (pas de double son). L'utilisateur peut
+    // l'activer depuis le panneau « Local control » ; le réglage
+    // est ensuite persisté comme n'importe quel autre.
+    false
 }
 
 impl Default for Settings {
@@ -57,8 +64,9 @@ impl Default for Settings {
             output_device: String::new(),
             midi_input: String::new(),
             gain: crate::audio::DEFAULT_GAIN,
-            local_control: true,
+            local_control: false,
             program: 0,
+            fx: crate::audio::SynthFxOptions::default(),
         }
     }
 }
@@ -111,6 +119,9 @@ pub fn load_from(path: &Path) -> ConfigFile {
             config.settings.soundfont = first.clone();
         }
     }
+    // Bornes FluidSynth : une ancienne valeur hors plage ou NaN venant
+    // d'un fichier retouché à la main ne doit pas casser le synthé.
+    config.settings.fx = config.settings.fx.clamped();
     config
 }
 
@@ -215,12 +226,46 @@ mod tests {
     }
 
     #[test]
+    fn roundtrips_fx_options_and_clamps_them() {
+        let path = temp_path("fx");
+        let mut config = ConfigFile::default();
+        config.settings.fx.reverb_on = true;
+        config.settings.fx.reverb_room_size = 0.7;
+        config.settings.fx.chorus_on = true;
+        config.settings.fx.chorus_nr = 7;
+        config.settings.fx.chorus_type = 1;
+        config.settings.fx.polyphony = 256;
+        save_to(&path, &config).unwrap();
+        let loaded = load_from(&path);
+        assert!(loaded.settings.fx.reverb_on);
+        assert!(loaded.settings.fx.chorus_on);
+        assert_eq!(loaded.settings.fx.chorus_nr, 7);
+        assert_eq!(loaded.settings.fx.chorus_type, 1);
+        assert_eq!(loaded.settings.fx.polyphony, 256);
+        assert!((loaded.settings.fx.reverb_room_size - 0.7).abs() < 1e-6);
+
+        // Valeurs hors plage d'un fichier retouché : ramenées dans les bornes FluidSynth.
+        std::fs::write(
+            &path,
+            r#"{"settings":{"fx":{"reverb_room_size":9.0,"reverb_width":-4.0,"chorus_nr":500,"chorus_speed":0.0,"polyphony":0}}}"#,
+        )
+        .unwrap();
+        let clamped = load_from(&path);
+        assert!((clamped.settings.fx.reverb_room_size - 1.0).abs() < 1e-6);
+        assert!((clamped.settings.fx.reverb_width - 0.0).abs() < 1e-6);
+        assert_eq!(clamped.settings.fx.chorus_nr, 99);
+        assert!((clamped.settings.fx.chorus_speed - 0.1).abs() < 1e-6);
+        assert_eq!(clamped.settings.fx.polyphony, 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn tolerates_missing_fields_from_older_versions() {
         let path = temp_path("partial");
         std::fs::write(&path, r#"{"settings":{"gain":0.8}}"#).unwrap();
         let loaded = load_from(&path);
         assert!((loaded.settings.gain - 0.8).abs() < f32::EPSILON);
-        assert!(loaded.settings.local_control);
+        assert!(!loaded.settings.local_control);
         assert!(!loaded.settings.soundfonts.is_empty());
         let _ = std::fs::remove_file(path);
     }
