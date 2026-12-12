@@ -441,6 +441,11 @@ pub fn list_midi_inputs() -> Vec<(String, String)> {
     let _ = seq.set_client_name(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile\0").unwrap());
     for client in alsa::seq::ClientIter::new(&seq) {
         let cid = client.get_client();
+        // System (0) et Midi Through (14) ne sont pas des claviers : les
+        // proposer comme entrée n'aurait aucun sens.
+        if cid <= 14 {
+            continue;
+        }
         let cname = client.get_name().unwrap_or("?").to_string();
         for port in alsa::seq::PortIter::new(&seq, cid) {
             let caps = port.get_capability();
@@ -1076,9 +1081,21 @@ impl SynthAudio {
         // Chaque erreur du callback correspond à un défaut de tampon
         // (underrun/xrun) : on la compte pour l'afficher dans l'interface.
         let underruns = Arc::clone(&stats.underruns);
+        // Un périphérique en erreur rappelle ce gestionnaire en boucle : sans
+        // temporisation, le journal défilait sans fin et le disque avec. Le
+        // compteur, lui, reste exact (il alimente le diagnostic).
+        let mut last_report: Option<std::time::Instant> = None;
         let err_fn = move |err: cpal::StreamError| {
-            underruns.fetch_add(1, Ordering::Relaxed);
-            eprintln!("Erreur du flux audio de sortie: {err}");
+            let total = underruns.fetch_add(1, Ordering::Relaxed) + 1;
+            let now = std::time::Instant::now();
+            let due = match last_report {
+                Some(last) => now.duration_since(last) >= std::time::Duration::from_secs(2),
+                None => true,
+            };
+            if due {
+                last_report = Some(now);
+                eprintln!("Erreur du flux audio de sortie ({total} au total) : {err}");
+            }
         };
 
         macro_rules! build {

@@ -1,4 +1,23 @@
-# qfluidsynth-mobile — Contrôleur de clavier MIDI sous Linux
+# qfluidsynth-mobile
+
+## Ligne de commande
+
+Sans argument, l'interface graphique démarre. Avec un argument, la même
+configuration est lue et modifiée depuis le terminal, sans interface :
+
+```sh
+qfluidsynth-mobile -h                  # toutes les options, en français
+qfluidsynth-mobile -v                  # version et chemin de la configuration
+qfluidsynth-mobile -s                  # état : clavier, sortie, latence, effets
+qfluidsynth-mobile -l                  # claviers, sorties et SoundFonts détectés
+qfluidsynth-mobile --midi-input Yamaha --local-control off
+qfluidsynth-mobile --buffer 256 --sample-rate 44100 --gain 0.8
+qfluidsynth-mobile --program 40 --test-tone 2
+```
+
+`--test-tone` joue l'instrument courant puis quitte, et renvoie un code non nul
+si le flux audio a signalé des erreurs.
+ — Contrôleur de clavier MIDI sous Linux
 
 Application **Rust** + **Qt 6 QML** (`cxx-qt`) + **CPAL** qui fait de
 l'ordinateur le synthétiseur d'un clavier MIDI USB sous Linux : les notes du
