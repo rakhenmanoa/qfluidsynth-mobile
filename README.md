@@ -12,7 +12,8 @@ sortie audio choisie.
   notes on/off avec vélocité, changements de programme et all-notes-off
   transmis à FluidSynth.
 - **Local control on/off** (désactivé par défaut, activable dans l'application) : envoi du CC 122 (`B0 7A 00` = Off, `B0 7A 7F` = On) au clavier via un abonnement ALSA sequencer au port writable du clavier, avec repli RawMIDI `hw:N,0,0` puis `amidi -p hw:N,0,0 -S "B0 7A xx"`. Désactivé, le son direct du clavier est coupé et seul l'ordinateur sonne ; activé, le clavier garde son son interne. Le statut confirme la cible réellement touchée (ex. `Local Off envoyé à Yamaha (hw:1,0,0) …`).
-- **Onglet FluidSynth (façon qsynth)** : réglages temps réel du synthétiseur — réverbération (`synth.reverb.*` : activation, taille de la pièce, amortissement, niveau, largeur stéréo) et chorus (`synth.chorus.*` : activation, nombre de voix, niveau, vitesse, profondeur, type sinusoïde/triangle), plus la polyphonie. Les effets sont coupés par défaut (comme `-R 0 -C 0`) ; chaque modification est appliquée immédiatement au moteur en cours de lecture et sauvegardée dans la configuration.
+- **Onglet FluidSynth (façon qsynth)** : réglages temps réel du synthétiseur — réverbération (`synth.reverb.*` : activation, taille de la pièce, amortissement, niveau, largeur stéréo) et chorus (`synth.chorus.*` : activation, nombre de voix, niveau, vitesse, profondeur, type sinusoïde/triangle),   plus la polyphonie. Les effets sont coupés par défaut (comme `-R 0 -C 0`) ; chaque modification est appliquée immédiatement au moteur en cours de lecture et sauvegardée dans la configuration.
+- **Préréglages d'effets** : trois jeux complets applicables d'un clic — **Sec** (aucun effet), **Hall** (grande réverbération) et **Chorus large** (chorus à 5 voix) — qui laissent la polyphonie intacte.
   Repérage du port Yamaha : `amidi -l` puis `amidi -p hw:1,0,0 -S "B0 7A 00"` (Local Off) / `"B0 7A 7F"` (Local On), en remplaçant `hw:1,0,0` par le port indiqué par `amidi -l`.
 - **SoundFonts** : chargement de plusieurs fichiers `.sf2` / `.sf3` (sélecteur
   de fichiers ou chemin), validation immédiate, choix du SoundFont actif et
@@ -89,8 +90,9 @@ fonctionne, mais pas celle lancée par `makepkg`.
    enregistrée. **Local control** est désactivé par
    défaut (seul l'ordinateur sonne, pas de double son) ; activez-le
    dans le panneau pour garder le son direct du clavier en plus de l'ordinateur.
-5. **Onglet « FluidSynth »** : activez et réglez la réverbération et le chorus
-   en temps réel, et la polyphonie ; les valeurs sont sauvegardées et
+5. **Onglet « FluidSynth »** : partez d'un préréglage (**Sec**, **Hall**,
+   **Chorus large**) puis affinez la réverbération et le chorus en temps
+   réel, ainsi que la polyphonie ; les valeurs sont sauvegardées et
    réappliquées au prochain démarrage. **Tester l'instrument** y vérifie
    le rendu avec les effets.
 2. **Sortie audio** : choisissez le périphérique de sortie et réglez le

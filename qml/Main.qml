@@ -55,6 +55,9 @@ ApplicationWindow {
     readonly property var soundfonts: {
         try { var p = JSON.parse(controller.soundfonts_json || "[]"); return p instanceof Array ? p : [] } catch (e) { return [] }
     }
+    readonly property var fxPresets: {
+        try { var p = JSON.parse(controller.fx_presets_json || "[]"); return p instanceof Array ? p : [] } catch (e) { return [] }
+    }
 
     function indexOfProgram(program) {
         for (var i = 0; i < instruments.length; ++i) {
@@ -695,6 +698,40 @@ ApplicationWindow {
                     y: 4
                     width: parent.width
                     spacing: 12
+
+                    // ── Préréglages d'effets ────────────────────────────
+                    Card {
+                        implicitHeight: fxPresetColumn.implicitHeight + 32
+                        ColumnLayout {
+                            id: fxPresetColumn
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 10
+                            SectionTitle { text: "Préréglages" }
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Applique un jeu d'effets complet d'un seul geste. Les curseurs ci-dessous restent modifiables ensuite."
+                                color: root.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Repeater {
+                                    model: root.fxPresets
+                                    ActionButton {
+                                        required property var modelData
+                                        required property int index
+                                        text: modelData.name
+                                        compact: true
+                                        Layout.fillWidth: true
+                                        onClicked: controller.apply_fx_preset(index)
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     Card {
                         implicitHeight: fxReverbColumn.implicitHeight + 32

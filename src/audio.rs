@@ -52,24 +52,29 @@ pub struct SynthFxOptions {
     pub polyphony: i32,
 }
 
+impl SynthFxOptions {
+    /// Valeurs de départ FluidSynth 2.4+, effets coupés (comme `-R 0 -C 0`).
+    const DEFAULT_BASE: SynthFxOptions = SynthFxOptions {
+        reverb_on: false,
+        reverb_room_size: 0.2,
+        reverb_damp: 0.0,
+        reverb_level: 0.9,
+        reverb_width: 0.5,
+        chorus_on: false,
+        chorus_nr: 3,
+        chorus_level: 0.6,
+        chorus_speed: 0.2,
+        chorus_depth: 4.25,
+        chorus_type: 0,
+        polyphony: 64,
+    };
+}
+
 impl Default for SynthFxOptions {
     fn default() -> Self {
         // Défauts utilisateur alignés `-R 0 -C 0` : effets coupés au
         // premier lancement, paramètres aux valeurs FluidSynth 2.4+.
-        Self {
-            reverb_on: false,
-            reverb_room_size: 0.2,
-            reverb_damp: 0.0,
-            reverb_level: 0.9,
-            reverb_width: 0.5,
-            chorus_on: false,
-            chorus_nr: 3,
-            chorus_level: 0.6,
-            chorus_speed: 0.2,
-            chorus_depth: 4.25,
-            chorus_type: 0,
-            polyphony: 64,
-        }
+        Self::DEFAULT_BASE
     }
 }
 
@@ -91,6 +96,53 @@ impl SynthFxOptions {
         }
     }
 }
+
+/// Préréglage d'effets proposé en un clic dans l'onglet « FluidSynth ».
+/// La polyphonie n'y est pas définie : le préréglage la conserve.
+pub struct FxPreset {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub options: SynthFxOptions,
+}
+
+pub const FX_PRESETS: &[FxPreset] = &[
+    FxPreset {
+        name: "Sec",
+        description: "Aucun effet, son direct du SoundFont.",
+        options: SynthFxOptions {
+            reverb_on: false,
+            chorus_on: false,
+            ..SynthFxOptions::DEFAULT_BASE
+        },
+    },
+    FxPreset {
+        name: "Hall",
+        description: "Grande réverbération, longue et aérée.",
+        options: SynthFxOptions {
+            reverb_on: true,
+            reverb_room_size: 0.85,
+            reverb_damp: 0.35,
+            reverb_level: 0.8,
+            reverb_width: 1.0,
+            chorus_on: false,
+            ..SynthFxOptions::DEFAULT_BASE
+        },
+    },
+    FxPreset {
+        name: "Chorus large",
+        description: "Chorus ample à 5 voix, sans réverbération.",
+        options: SynthFxOptions {
+            reverb_on: false,
+            chorus_on: true,
+            chorus_nr: 5,
+            chorus_level: 2.0,
+            chorus_speed: 0.3,
+            chorus_depth: 8.0,
+            chorus_type: 0,
+            ..SynthFxOptions::DEFAULT_BASE
+        },
+    },
+];
 
 #[derive(Clone, Copy)]
 pub enum AudioCommand {
@@ -798,6 +850,41 @@ mod fx_tests {
             .iter()
             .find(|path| Path::new(path).is_file())
             .map(|path| path.to_string())
+    }
+
+    /// Les préréglages doivent rester dans les bornes FluidSynth, ne rien
+    /// changer à la polyphonie, et proposer les trois cas attendus.
+    #[test]
+    fn presets_stay_within_fluid_ranges() {
+        let by_name = |name: &str| {
+            FX_PRESETS
+                .iter()
+                .find(|preset| preset.name == name)
+                .unwrap_or_else(|| panic!("préréglage « {name} » absent"))
+        };
+        for preset in FX_PRESETS {
+            assert!(!preset.name.is_empty());
+            assert_eq!(
+                preset.options,
+                preset.options.clamped(),
+                "préréglage « {} » hors bornes",
+                preset.name
+            );
+        }
+
+        let dry = by_name("Sec");
+        assert!(!dry.options.reverb_on && !dry.options.chorus_on);
+
+        let hall = by_name("Hall");
+        assert!(hall.options.reverb_on);
+        assert!(!hall.options.chorus_on);
+        assert!(hall.options.reverb_room_size > dry.options.reverb_room_size);
+
+        let chorus = by_name("Chorus large");
+        assert!(chorus.options.chorus_on);
+        assert!(!chorus.options.reverb_on);
+        assert!(chorus.options.chorus_nr >= 5);
+        assert!(chorus.options.chorus_level > SynthFxOptions::default().chorus_level);
     }
 
     /// Les options d'effets doivent réellement atteindre le moteur

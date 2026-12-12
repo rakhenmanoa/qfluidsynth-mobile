@@ -33,6 +33,7 @@ pub mod qobject {
         #[qproperty(f32, chorus_depth)]
         #[qproperty(i32, chorus_type)]
         #[qproperty(i32, polyphony)]
+        #[qproperty(QString, fx_presets_json)]
         type MidiController = super::MidiControllerRust;
 
         #[qinvokable]
@@ -77,6 +78,9 @@ pub mod qobject {
         #[qinvokable]
         fn apply_fx_options(self: Pin<&mut MidiController>);
 
+        #[qinvokable]
+        fn apply_fx_preset(self: Pin<&mut MidiController>, index: i32);
+
     }
 
     impl cxx_qt::Threading for MidiController {}
@@ -112,6 +116,15 @@ pub const INSTRUMENTS: &[(&str, u8)] = &[
     ("Steel Drum", 114),
     ("Cymbale inversée", 119),
 ];
+
+/// Préréglages d'effets exposés à l'interface (nom + description).
+fn fx_presets_json() -> String {
+    let values: Vec<serde_json::Value> = crate::audio::FX_PRESETS
+        .iter()
+        .map(|preset| serde_json::json!({ "name": preset.name, "description": preset.description }))
+        .collect();
+    serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
+}
 
 fn instruments_json() -> String {
     let values: Vec<serde_json::Value> = INSTRUMENTS
@@ -168,6 +181,7 @@ pub struct MidiControllerRust {
     chorus_depth: f32,
     chorus_type: i32,
     polyphony: i32,
+    fx_presets_json: QString,
 
     settings: Settings,
     audio: Option<SynthAudio>,
@@ -212,6 +226,7 @@ impl Default for MidiControllerRust {
             chorus_depth: config.settings.fx.chorus_depth as f32,
             chorus_type: config.settings.fx.chorus_type,
             polyphony: config.settings.fx.polyphony,
+            fx_presets_json: QString::from(&fx_presets_json()),
             settings: config.settings,
             audio: None,
             midi_stop: None,
@@ -582,6 +597,39 @@ impl qobject::MidiController {
             audio.set_fx_options(fx);
         }
         self.as_mut().persist();
+    }
+
+    pub fn apply_fx_preset(mut self: Pin<&mut Self>, index: i32) {
+        let Some(preset) = usize::try_from(index)
+            .ok()
+            .and_then(|index| crate::audio::FX_PRESETS.get(index))
+        else {
+            return;
+        };
+        // Le préréglage ne touche pas à la polyphonie choisie par l'utilisateur.
+        let fx = crate::audio::SynthFxOptions {
+            polyphony: self.rust().polyphony,
+            ..preset.options
+        }
+        .clamped();
+        let name = preset.name;
+        self.as_mut().set_reverb_on(fx.reverb_on);
+        self.as_mut().set_reverb_room_size(fx.reverb_room_size as f32);
+        self.as_mut().set_reverb_damp(fx.reverb_damp as f32);
+        self.as_mut().set_reverb_level(fx.reverb_level as f32);
+        self.as_mut().set_reverb_width(fx.reverb_width as f32);
+        self.as_mut().set_chorus_on(fx.chorus_on);
+        self.as_mut().set_chorus_nr(fx.chorus_nr);
+        self.as_mut().set_chorus_level(fx.chorus_level as f32);
+        self.as_mut().set_chorus_speed(fx.chorus_speed as f32);
+        self.as_mut().set_chorus_depth(fx.chorus_depth as f32);
+        self.as_mut().set_chorus_type(fx.chorus_type);
+        self.as_mut().set_polyphony(fx.polyphony);
+        // Réutilise le chemin unique d'application + sauvegarde.
+        self.as_mut().apply_fx_options();
+        self.as_mut().set_status_text(QString::from(&format!(
+            "Préréglage « {name} » appliqué."
+        )));
     }
 
     fn persist(mut self: Pin<&mut Self>) {
