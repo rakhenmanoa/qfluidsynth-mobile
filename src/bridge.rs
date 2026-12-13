@@ -10,6 +10,8 @@ pub mod qobject {
         #[qml_element]
         #[qproperty(QString, status_text)]
         #[qproperty(i32, status_seq)]
+        #[qproperty(bool, sustain)]
+        #[qproperty(i32, pedal_value)]
         #[qproperty(QString, soundfont_path)]
         #[qproperty(bool, soundfont_ok)]
         #[qproperty(QString, instruments_json)]
@@ -146,7 +148,7 @@ use alsa;
 use cxx_qt::CxxQtType;
 use cxx_qt_lib::QString;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 /// Instruments General MIDI proposés dans l'interface (programme 0–127).
@@ -168,10 +170,16 @@ pub const INSTRUMENTS: &[(&str, u8)] = &[
 
 /// Notes tenues, partagées entre le fil MIDI et l'interface : un bit par
 /// touche, sans verrou, pour ne jamais ralentir la lecture des évènements.
+/// La pédale de sustain (CC 64) garde aussi allumées les notes relâchées
+/// tant qu'elle est enfoncée.
 #[derive(Default)]
 struct NoteState {
     low: AtomicU64,
     high: AtomicU64,
+    sus_low: AtomicU64,
+    sus_high: AtomicU64,
+    pedal: AtomicBool,
+    pedal_value: AtomicU8,
 }
 
 impl NoteState {
@@ -185,6 +193,15 @@ impl NoteState {
         }
     }
 
+    fn sus_slot(&self, note: u8) -> (&AtomicU64, u64) {
+        let note = note.min(127);
+        if note < 64 {
+            (&self.sus_low, 1u64 << note)
+        } else {
+            (&self.sus_high, 1u64 << (note - 64))
+        }
+    }
+
     fn press(&self, note: u8) {
         let (word, mask) = self.slot(note);
         word.fetch_or(mask, Ordering::Relaxed);
@@ -192,20 +209,58 @@ impl NoteState {
 
     fn release(&self, note: u8) {
         let (word, mask) = self.slot(note);
-        word.fetch_and(!mask, Ordering::Relaxed);
+        if self.pedal.load(Ordering::Relaxed) {
+            // La note reste sonore : on la déplace dans l'ensemble soutenu.
+            word.fetch_and(!mask, Ordering::Relaxed);
+            let (sus_word, sus_mask) = self.sus_slot(note);
+            sus_word.fetch_or(sus_mask, Ordering::Relaxed);
+        } else {
+            word.fetch_and(!mask, Ordering::Relaxed);
+            let (sus_word, sus_mask) = self.sus_slot(note);
+            sus_word.fetch_and(!sus_mask, Ordering::Relaxed);
+        }
+    }
+
+    fn set_pedal(&self, value: u8) {
+        let on = value >= 64;
+        self.pedal.store(on, Ordering::Relaxed);
+        self.pedal_value.store(value, Ordering::Relaxed);
+        if !on {
+            // Pédale relâchée : les notes tenues par elle s'éteignent.
+            self.sus_low.store(0, Ordering::Relaxed);
+            self.sus_high.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn sustain(&self) -> bool {
+        self.pedal.load(Ordering::Relaxed)
+    }
+
+    fn pedal_value(&self) -> u8 {
+        self.pedal_value.load(Ordering::Relaxed)
     }
 
     fn clear(&self) {
         self.low.store(0, Ordering::Relaxed);
         self.high.store(0, Ordering::Relaxed);
+        self.sus_low.store(0, Ordering::Relaxed);
+        self.sus_high.store(0, Ordering::Relaxed);
+        self.pedal.store(false, Ordering::Relaxed);
+        self.pedal_value.store(0, Ordering::Relaxed);
     }
 
     fn notes(&self) -> Vec<u8> {
         let low = self.low.load(Ordering::Relaxed);
         let high = self.high.load(Ordering::Relaxed);
+        let sus_low = self.sus_low.load(Ordering::Relaxed);
+        let sus_high = self.sus_high.load(Ordering::Relaxed);
         (0u8..128)
             .filter(|note| {
-                let bit = if *note < 64 { low >> note } else { high >> (note - 64) };
+                let bit = if *note < 64 {
+                    (low >> note) | (sus_low >> note)
+                } else {
+                    (high >> (note - 64)) | (sus_high >> (note - 64))
+                };
                 bit & 1 == 1
             })
             .collect()
@@ -295,6 +350,8 @@ pub struct MidiControllerRust {
     custom_presets_json: QString,
     underruns: i32,
     active_voices: i32,
+    sustain: bool,
+    pedal_value: i32,
     peak_voices: i32,
     notes_json: QString,
 
@@ -373,6 +430,8 @@ impl Default for MidiControllerRust {
             custom_presets_json: QString::from(&custom_presets_json(&config.settings.custom_presets)),
             underruns: 0,
             active_voices: 0,
+            sustain: false,
+            pedal_value: 0,
             peak_voices: 0,
             notes_json: QString::from("[]"),
             settings: config.settings,
@@ -751,6 +810,10 @@ impl qobject::MidiController {
     /// enfoncées seulement quand la liste a changé, pour ne pas repeindre
     /// 88 touches trente fois par seconde sans raison.
     pub fn refresh_notes(mut self: Pin<&mut Self>) {
+        let sustain = self.rust().notes.sustain();
+        let pedal_value = self.rust().notes.pedal_value() as i32;
+        self.as_mut().set_sustain(sustain);
+        self.as_mut().set_pedal_value(pedal_value);
         let notes = self.rust().notes.notes();
         if notes == self.rust().last_notes {
             return;
@@ -1094,7 +1157,18 @@ impl qobject::MidiController {
                                         }
                                         alsa::seq::EventType::Controller => {
                                             if let Some(c) = ev.get_data::<EvCtrl>() {
-                                                if c.param == 120 || c.param == 123 {
+                                                if c.param == 64 {
+                                                    // Pédale de sustain : on garde
+                                                    // les notes allumées côté
+                                                    // visuel, et FluidSynth gère
+                                                    // la tenue côté audio.
+                                                    held.set_pedal(c.value as u8);
+                                                    producer.push(AudioCommand::MidiControlChange {
+                                                        channel: c.channel,
+                                                        param: 64,
+                                                        value: c.value as u8,
+                                                    });
+                                                } else if c.param == 120 || c.param == 123 {
                                                     held.clear();
                                                     producer.push(AudioCommand::MidiAllNotesOff);
                                                 }

@@ -252,6 +252,11 @@ pub enum AudioCommand {
         program: u8,
     },
     MidiAllNotesOff,
+    MidiControlChange {
+        channel: u8,
+        param: u8,
+        value: u8,
+    },
     SetActiveSoundfont(usize),
     SetGain(f32),
     SetFxOptions(SynthFxOptions),
@@ -282,6 +287,7 @@ extern "C" {
     fn fluid_synth_noteon(synth: *mut FluidSynth, chan: c_int, key: c_int, vel: c_int) -> c_int;
     fn fluid_synth_noteoff(synth: *mut FluidSynth, chan: c_int, key: c_int) -> c_int;
     fn fluid_synth_all_sounds_off(synth: *mut FluidSynth, chan: c_int) -> c_int;
+    fn fluid_synth_cc(synth: *mut FluidSynth, chan: c_int, ctrl: c_int, val: c_int) -> c_int;
     fn fluid_synth_set_gain(synth: *mut FluidSynth, gain: c_float);
     fn fluid_synth_reverb_on(synth: *mut FluidSynth, fx_group: c_int, on: c_int) -> c_int;
     fn fluid_synth_set_reverb_group_roomsize(synth: *mut FluidSynth, fx_group: c_int, roomsize: c_double) -> c_int;
@@ -900,6 +906,11 @@ impl Player {
             AudioCommand::MidiAllNotesOff => {
                 for ch in 0..16u8 {
                     unsafe { fluid_synth_all_sounds_off(self.fluid.synth, ch as c_int); }
+                }
+            }
+            AudioCommand::MidiControlChange { channel, param, value } => {
+                unsafe {
+                    fluid_synth_cc(self.fluid.synth, channel as c_int, param as c_int, value as c_int);
                 }
             }
             AudioCommand::SetActiveSoundfont(index) => {

@@ -609,6 +609,11 @@ ApplicationWindow {
                     ok: controller.underruns === 0
                 }
 
+                StatusChip {
+                    text: "Pédale"
+                    ok: controller.sustain
+                }
+
                 Item { Layout.fillWidth: true }
             }
         }
@@ -661,21 +666,59 @@ ApplicationWindow {
                                 wrapMode: Text.WordWrap
                             }
 
-                            Rectangle {
+                            RowLayout {
                                 Layout.fillWidth: true
-                                implicitHeight: piano.implicitHeight + 16
-                                radius: 10
-                                color: root.bg
-                                border.width: 1
-                                border.color: root.border
+                                spacing: 8
 
-                                PianoKeyboard {
-                                    id: piano
-                                    anchors.fill: parent
-                                    anchors.margins: 8
-                                    notes: root.playedNotes
-                                    onNotePressed: function (note) { controller.play_note(note, 100) }
-                                    onNoteReleased: function (note) { controller.release_note(note) }
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    implicitHeight: piano.implicitHeight + 16
+                                    radius: 10
+                                    color: root.bg
+                                    border.width: 1
+                                    border.color: root.border
+
+                                    PianoKeyboard {
+                                        id: piano
+                                        anchors.fill: parent
+                                        anchors.margins: 8
+                                        notes: root.playedNotes
+                                        onNotePressed: function (note) { controller.play_note(note, 100) }
+                                        onNoteReleased: function (note) { controller.release_note(note) }
+                                    }
+                                }
+
+                                // Petite jauge verticale : niveau de la
+                                // pédale de sustain (CC 64, 0 à 127).
+                                ColumnLayout {
+                                    spacing: 4
+                                    Layout.alignment: Qt.AlignBottom
+
+                                    Rectangle {
+                                        width: 14
+                                        implicitHeight: piano.implicitHeight + 16
+                                        radius: 7
+                                        color: root.bg
+                                        border.width: 1
+                                        border.color: root.border
+
+                                        Rectangle {
+                                            anchors.bottom: parent.bottom
+                                            anchors.horizontalCenter: parent.horizontalCenter
+                                            anchors.bottomMargin: 2
+                                            width: parent.width - 4
+                                            height: Math.max(0, (parent.height - 4) * (controller.pedal_value / 127.0))
+                                            radius: 5
+                                            color: controller.pedal_value >= 64 ? root.accent : root.muted
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "Péd."
+                                        color: root.muted
+                                        font.pixelSize: 9
+                                        Layout.alignment: Qt.AlignHCenter
+                                    }
                                 }
                             }
 
