@@ -26,6 +26,13 @@ pub fn prepare_pipewire_latency(settings: &Settings) {
 }
 
 fn main() {
+    // Libasound traverse les greffons absents (OSS, a52, cartes 2…7) à chaque
+    // énumération et écrit ses plaintes directement sur stderr, alors que rien
+    // n'est cassé. On filtre ces lignes ; le reste — Qt, FluidSynth, nos
+    // propres erreurs — continue d'arriver.
+    audio::filter_alsa_noise();
+    audio::silence_fluidsynth_sdl_warning();
+
     // Une commande en ligne de commande (--help, --status, --buffer 256…)
     // s'exécute sans interface ; sans argument, le QML démarre.
     if let Some(code) = cli::run() {

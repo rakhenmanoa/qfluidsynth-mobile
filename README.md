@@ -43,8 +43,8 @@ sortie audio choisie.
 - **Entrée MIDI** : sélection du périphérique d'entrée ALSA (clavier USB…),
   notes on/off avec vélocité, changements de programme et all-notes-off
   transmis à FluidSynth.
-- **Clavier visuel** : un onglet lui est dédié ; les 88 touches (A0–C8) y sont
-  dessinées à la verticale, la plus grave en bas, et s'allument en temps réel
+- **Clavier visuel** : en haut de la page *Clavier MIDI*, les 88 touches
+  (A0–C8) sont dessinées à la verticale, la plus grave en bas, et s'allument en temps réel
   avec le nom des notes tenues sous le clavier. Il est aussi jouable à la
   souris (clic et glissando), sans clavier MIDI branché. All-notes-off et
   débranchement éteignent les touches.
@@ -179,4 +179,11 @@ ignorés. La prochaine sauvegarde écrit le nouveau fichier.
   panneau du clavier.
 - FluidSynth charge les SoundFonts au démarrage du moteur audio ; changer de
   SoundFont reconstruit le moteur (léger décrochage audio).
+- Les lignes `ALSA lib …` (greffons OSS/a52 absents, cartes inexistantes)
+  sont filtrées à l'affichage : elles ne signalent aucune panne. Lancez
+  `QFLUIDSYNTH_ALSA_LOGS=1 qfluidsynth-mobile` pour les revoir.
+- L'avertissement `SDL3 not initialized` de FluidSynth est écarté à la
+  source : il concerne le pilote audio de FluidSynth, que l'application
+  n'utilise pas (la sortie passe par CPAL). Les autres avertissements et
+  erreurs de FluidSynth restent affichés.
 - Application Qt pour Linux (bureau et mobile Linux) uniquement.

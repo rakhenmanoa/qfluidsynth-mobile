@@ -59,6 +59,10 @@ pub struct StreamStats {
     pub peak_voices: Arc<AtomicU32>,
     /// Trames rendues : si ce compteur n'avance plus, le flux est mort.
     pub frames: Arc<AtomicU64>,
+    /// Levé quand le pilote rappelle le gestionnaire d'erreurs en rafale
+    /// (`POLLERR` d'ALSA…) : le flux est bon à relancer sans attendre que
+    /// les trames s'arrêtent, cpal le rappelant alors en boucle serrée.
+    pub fatal: Arc<AtomicBool>,
 }
 
 /// Configuration de la sortie audio choisie par l'utilisateur.
@@ -98,7 +102,7 @@ use ringbuf::{HeapProd, HeapRb};
 use std::ffi::CString;
 use std::os::raw::{c_char, c_double, c_float, c_int, c_void};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Motif joué par l'aperçu sonore (bouton « Tester »).
@@ -262,7 +266,11 @@ struct FluidSynth {
     _private: [u8; 0],
 }
 
+type FluidLogFn = unsafe extern "C" fn(c_int, *const c_char, *mut c_void);
+
 extern "C" {
+    fn fluid_set_log_function(level: c_int, fun: Option<FluidLogFn>, data: *mut c_void) -> Option<FluidLogFn>;
+    fn fluid_default_log_function(level: c_int, message: *const c_char, data: *mut c_void);
     fn new_fluid_settings() -> *mut FluidSettings;
     fn delete_fluid_settings(settings: *mut FluidSettings);
     fn fluid_settings_setnum(settings: *mut FluidSettings, name: *const c_char, value: c_double) -> c_int;
@@ -424,6 +432,79 @@ pub fn validate_soundfont(path: &str) -> Result<(), String> {
         EngineOptions::default(),
     )
     .map(|_| ())
+}
+
+/// Libasound écrit ses diagnostics directement sur stderr, sans passer par
+/// nous : au démarrage et à chaque tentative de sortie, il traverse les
+/// greffons absents (OSS, a52, cartes inexistantes) et noierait le journal
+/// sous des lignes sans gravité. stderr passe donc par un filtre qui laisse
+/// tout passer — Qt, FluidSynth, nos propres messages — sauf les lignes
+/// `ALSA lib`.
+/// `QFLUIDSYNTH_ALSA_LOGS=1` les rétablit pour le diagnostic matériel.
+pub fn filter_alsa_noise() {
+    if std::env::var_os("QFLUIDSYNTH_ALSA_LOGS").is_some() {
+        return;
+    }
+    unsafe {
+        let mut fds = [0 as libc::c_int; 2];
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return;
+        }
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let saved = libc::dup(libc::STDERR_FILENO);
+        if saved < 0 || libc::dup2(write_fd, libc::STDERR_FILENO) < 0 {
+            libc::close(read_fd);
+            libc::close(write_fd);
+            if saved >= 0 {
+                libc::close(saved);
+            }
+            return;
+        }
+        libc::close(write_fd);
+        // Le filtre lit le tube et réécrit sur le stderr d'origine ; le tube
+        // ne déborde jamais tant que ce thread vit.
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::fd::FromRawFd as _;
+            let input = std::fs::File::from_raw_fd(read_fd);
+            let mut output = std::fs::File::from_raw_fd(saved);
+            for line in BufReader::new(input).lines() {
+                let Ok(line) = line else { break };
+                if line.starts_with("ALSA lib ") {
+                    continue;
+                }
+                if output.write_all(line.as_bytes()).is_err() || output.write_all(b"\n").is_err() {
+                    break;
+                }
+                let _ = output.flush();
+            }
+        });
+    }
+}
+
+/// Le pilote audio de FluidSynth n'est pas utilisé : CPAL sort le son et nous
+/// ne demandons à FluidSynth que la synthèse. Au démarrage, la création des
+/// réglages enregistre pourtant les pilotes compilés et SDL3 se plaint de
+/// n'être « pas initialisé » — un avertissement sans objet, qui ferait croire
+/// à une panne. On le retire à la source, en gardant tous les autres
+/// avertissements de FluidSynth.
+pub fn silence_fluidsynth_sdl_warning() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        // FLUID_WARN = 2 : seuls les avertissements sont filtrés, paniques et
+        // erreurs gardent le gestionnaire par défaut.
+        fluid_set_log_function(2, Some(fluidsynth_warning), std::ptr::null_mut());
+    });
+}
+
+unsafe extern "C" fn fluidsynth_warning(level: c_int, message: *const c_char, data: *mut c_void) {
+    if !message.is_null() {
+        let text = std::ffi::CStr::from_ptr(message).to_string_lossy();
+        if text.contains("SDL3 not initialized") {
+            return;
+        }
+    }
+    fluid_default_log_function(level, message, data);
 }
 
 pub fn list_output_devices() -> Vec<String> {
@@ -1086,13 +1167,32 @@ impl SynthAudio {
         // Chaque erreur du callback correspond à un défaut de tampon
         // (underrun/xrun) : on la compte pour l'afficher dans l'interface.
         let underruns = Arc::clone(&stats.underruns);
+        let fatal = Arc::clone(&stats.fatal);
         // Un périphérique en erreur rappelle ce gestionnaire en boucle : sans
         // temporisation, le journal défilait sans fin et le disque avec. Le
-        // compteur, lui, reste exact (il alimente le diagnostic).
+        // compteur, lui, reste exact (il alimente le diagnostic). Une rafale
+        // (32 erreurs en une demi-seconde, comme un `POLLERR` d'ALSA qui ne
+        // s'efface pas) signale un flux mort : on lève le drapeau pour que le
+        // pont le relance, et on cesse d'imprimer — sans cela le pilote
+        // rappelait ce gestionnaire des millions de fois.
         let mut last_report: Option<std::time::Instant> = None;
+        let mut burst = 0u32;
+        let mut burst_start: Option<std::time::Instant> = None;
         let err_fn = move |err: cpal::StreamError| {
             let total = underruns.fetch_add(1, Ordering::Relaxed) + 1;
             let now = std::time::Instant::now();
+            let start = burst_start.unwrap_or(now);
+            if now.duration_since(start) > std::time::Duration::from_millis(500) {
+                burst_start = Some(now);
+                burst = 0;
+            }
+            burst += 1;
+            if burst >= 32 {
+                if !fatal.swap(true, Ordering::Relaxed) {
+                    eprintln!("Sortie audio en erreur : {err} — relance du flux en cours");
+                }
+                return;
+            }
             let due = match last_report {
                 Some(last) => now.duration_since(last) >= std::time::Duration::from_secs(2),
                 None => true,

@@ -313,6 +313,10 @@ pub struct MidiControllerRust {
     /// nombre de contrôles consécutifs sans progrès.
     last_frames: u64,
     stalled_polls: u32,
+    /// Dernière relance du flux et délai avant la suivante : un périphérique
+    /// durablement en panne ne doit pas être rouvert en boucle.
+    last_rebuild: Option<std::time::Instant>,
+    rebuild_backoff_ms: u64,
     /// Touches actuellement enfoncées sur le clavier, lues par le clavier
     /// visuel de l'interface.
     notes: Arc<NoteState>,
@@ -376,6 +380,8 @@ impl Default for MidiControllerRust {
             last_midi_inputs: Vec::new(),
             last_frames: 0,
             stalled_polls: 0,
+            last_rebuild: None,
+            rebuild_backoff_ms: 0,
             notes: Arc::new(NoteState::default()),
             last_notes: Vec::new(),
         }
@@ -741,16 +747,25 @@ impl qobject::MidiController {
     /// Un flux qui ne rend plus aucune trame est mort (périphérique perdu,
     /// erreur du pilote) : on le relance au lieu d'exiger un redémarrage de
     /// l'application. Trois contrôles consécutifs (~2,4 s) pour éviter de
-    /// relancer sur un simple hoquet.
+    /// relancer sur un simple hoquet ; une rafale d'erreurs du pilote
+    /// (`POLLERR`) suffit, elle, à le condamner aussitôt.
     fn check_stream_health(mut self: Pin<&mut Self>) {
-        let frames = match self.rust().audio.as_ref() {
-            Some(audio) => audio.stats.frames.load(Ordering::Relaxed),
+        let (frames, fatal) = match self.rust().audio.as_ref() {
+            Some(audio) => (
+                audio.stats.frames.load(Ordering::Relaxed),
+                // Rafale d'erreurs du pilote (POLLERR…) : le flux est perdu.
+                audio.stats.fatal.load(Ordering::Relaxed),
+            ),
             None => {
                 self.as_mut().rust_mut().stalled_polls = 0;
                 return;
             }
         };
-        if frames == self.rust().last_frames {
+        if fatal {
+            // Inutile d'attendre que les trames s'arrêtent : le pilote a déjà
+            // condamné le flux et le rappelle en boucle serrée.
+            self.as_mut().rust_mut().stalled_polls = 3;
+        } else if frames == self.rust().last_frames {
             self.as_mut().rust_mut().stalled_polls += 1;
         } else {
             self.as_mut().rust_mut().stalled_polls = 0;
@@ -759,10 +774,21 @@ impl qobject::MidiController {
         if self.rust().stalled_polls < 3 {
             return;
         }
+        // Un périphérique qui échoue à chaque réouverture ne doit pas être
+        // relancé toutes les secondes : le délai double à chaque échec.
+        let now = std::time::Instant::now();
+        if let Some(last) = self.rust().last_rebuild {
+            let wait = std::time::Duration::from_millis(self.rust().rebuild_backoff_ms.max(1_500));
+            if now.duration_since(last) < wait {
+                return;
+            }
+        }
         self.as_mut().rust_mut().stalled_polls = 0;
+        self.as_mut().rust_mut().last_rebuild = Some(now);
         eprintln!("sortie audio immobile : relance du flux audio");
         match self.as_mut().rust_mut().rebuild_engine() {
             Ok(()) => {
+                self.as_mut().rust_mut().rebuild_backoff_ms = 1_500;
                 self.as_mut().rust_mut().last_frames = 0;
                 let described = self
                     .rust()
@@ -774,9 +800,14 @@ impl qobject::MidiController {
                     "Sortie audio relancée automatiquement : {described}."
                 )));
             }
-            Err(err) => self
-                .as_mut()
-                .set_status_text(QString::from(&format!("Sortie audio perdue : {err}"))),
+            Err(err) => {
+                let backoff = (self.rust().rebuild_backoff_ms.max(1_500) * 2).min(30_000);
+                self.as_mut().rust_mut().rebuild_backoff_ms = backoff;
+                self.as_mut().set_status_text(QString::from(&format!(
+                    "Sortie audio perdue : {err} — nouvelle tentative dans {} s.",
+                    backoff / 1000
+                )));
+            }
         }
     }
 

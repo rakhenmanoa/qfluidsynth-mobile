@@ -152,10 +152,10 @@ ApplicationWindow {
 
     // Suit les touches enfoncées pour le clavier visuel : 30 ms donnent une
     // réponse immédiate, et le pont ne publie que sur changement réel. Le
-    // clavier a son propre onglet, c'est lui qu'on interroge.
+    // clavier vit dans le premier onglet, c'est lui qu'on interroge.
     Timer {
         interval: 30
-        running: root.visible && root.currentTab === 1
+        running: root.visible && root.currentTab === 0
         repeat: true
         onTriggered: controller.refresh_notes()
     }
@@ -617,8 +617,7 @@ ApplicationWindow {
             Layout.fillWidth: true
             spacing: 10
             TabButton { text: "Clavier MIDI"; Layout.fillWidth: true; selected: root.currentTab === 0; onClicked: root.currentTab = 0 }
-            TabButton { text: "Notes jouées"; Layout.fillWidth: true; selected: root.currentTab === 1; onClicked: root.currentTab = 1 }
-            TabButton { text: "FluidSynth"; Layout.fillWidth: true; selected: root.currentTab === 2; onClicked: root.currentTab = 2 }
+            TabButton { text: "FluidSynth"; Layout.fillWidth: true; selected: root.currentTab === 1; onClicked: root.currentTab = 1 }
         }
 
         StackLayout {
@@ -641,6 +640,56 @@ ApplicationWindow {
                     y: 4
                     width: parent.width
                     spacing: 12
+
+                    // ── Clavier visuel ─────────────────────────────────────────
+                    Card {
+                        implicitHeight: visualColumn.implicitHeight + 32
+
+                        ColumnLayout {
+                            id: visualColumn
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 10
+
+                            SectionTitle { text: "Notes jouées" }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Touches tenues, et jouables à la souris. A0 en bas, C8 en haut."
+                                color: root.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                implicitHeight: piano.implicitHeight + 16
+                                radius: 10
+                                color: root.bg
+                                border.width: 1
+                                border.color: root.border
+
+                                PianoKeyboard {
+                                    id: piano
+                                    anchors.fill: parent
+                                    anchors.margins: 8
+                                    notes: root.playedNotes
+                                    onNotePressed: function (note) { controller.play_note(note, 100) }
+                                    onNoteReleased: function (note) { controller.release_note(note) }
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: root.playedNotes.length === 0
+                                      ? "Aucune note tenue — jouez au clavier ou à la souris."
+                                      : root.playedLabel
+                                color: root.playedNotes.length === 0 ? root.muted : root.accent
+                                font.pixelSize: 12
+                                elide: Text.ElideRight
+                            }
+                        }
+                    }
 
                     // ── Clavier MIDI ───────────────────────────────────────────
                     Card {
@@ -1041,58 +1090,7 @@ ApplicationWindow {
                             }
                         }
 
-            // ── Onglet 1 : clavier visuel, à la verticale ──────────────────
-            Card {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-
-                ColumnLayout {
-                    anchors.fill: parent
-                    anchors.margins: 16
-                    spacing: 10
-
-                    SectionTitle { text: "Notes jouées" }
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: "Touches tenues, et jouables à la souris. A0 en bas, C8 en haut."
-                        color: root.muted
-                        font.pixelSize: 12
-                        wrapMode: Text.WordWrap
-                    }
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        Layout.minimumHeight: 240
-                        radius: 10
-                        color: root.bg
-                        border.width: 1
-                        border.color: root.border
-
-                        PianoKeyboard {
-                            id: piano
-                            anchors.fill: parent
-                            anchors.margins: 8
-                            notes: root.playedNotes
-                            onNotePressed: function (note) { controller.play_note(note, 100) }
-                            onNoteReleased: function (note) { controller.release_note(note) }
-                        }
-                    }
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: root.playedNotes.length === 0
-                              ? "Aucune note tenue — jouez au clavier ou à la souris."
-                              : root.playedLabel
-                        color: root.playedNotes.length === 0 ? root.muted : root.accent
-                        font.pixelSize: 12
-                        elide: Text.ElideRight
-                    }
-                }
-            }
-
-            // ── Onglet 2 : FluidSynth (effets + paramètres, façon qsynth) ──
+            // ── Onglet 1 : FluidSynth (effets + paramètres, façon qsynth) ──
             Flickable {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
