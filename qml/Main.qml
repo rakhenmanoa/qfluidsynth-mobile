@@ -66,6 +66,9 @@ ApplicationWindow {
     readonly property var customPresets: {
         try { var p = JSON.parse(controller.custom_presets_json || "[]"); return p instanceof Array ? p : [] } catch (e) { return [] }
     }
+    // Un statut qui contient de quoi alerter (échec, clavier absent) allume la
+    // pastille en ambre plutôt qu'en teal.
+    readonly property bool statusWarns: /✗|non détecté|impossible|échou|perdu|muet/.test(controller.status_text)
     readonly property var interpLabels: ["Aucune", "Linéaire", "4e ordre", "7e ordre"]
     readonly property var interpValues: [0, 1, 4, 7]
 
@@ -172,6 +175,38 @@ ApplicationWindow {
         color: root.text
         font.pixelSize: 16
         font.bold: true
+    }
+
+    // Petite pastille d'état : clavier, latence, voix. Lisible d'un coup d'œil
+    // là où un paragraphe explicatif demandait de tout lire.
+    component StatusChip: Rectangle {
+        id: chip
+        property string text: ""
+        property bool ok: true
+        implicitWidth: chipRow.implicitWidth + 20
+        implicitHeight: 26
+        radius: 13
+        color: root.surfaceAlt
+        border.width: 1
+        border.color: root.border
+        RowLayout {
+            id: chipRow
+            anchors.centerIn: parent
+            spacing: 6
+            Rectangle {
+                width: 7
+                height: 7
+                radius: 4
+                color: chip.ok ? root.accent : root.warning
+            }
+            Text {
+                text: chip.text
+                color: chip.ok ? root.text : root.warning
+                font.pixelSize: 11
+                elide: Text.ElideRight
+                Layout.maximumWidth: 150
+            }
+        }
     }
 
     component FieldLabel: Text {
@@ -314,6 +349,8 @@ ApplicationWindow {
                 wrapMode: Text.WordWrap
             }
         }
+        Item { Layout.fillWidth: true }
+
         Switch {
             checked: fxSwitchRow.checked
             onToggled: {
@@ -337,32 +374,41 @@ ApplicationWindow {
             Text {
                 text: "qfluidsynth-mobile"
                 color: root.text
-                font.pixelSize: 28
+                font.pixelSize: 26
                 font.bold: true
             }
 
-            Text {
-                text: "Contrôleur de clavier MIDI · FluidSynth"
-                color: root.muted
-                font.pixelSize: 13
-            }
-
-            Text {
+            RowLayout {
                 Layout.fillWidth: true
-                text: controller.midi_input !== ""
-                    ? "Entrée MIDI connectée — les notes du clavier sont synthétisées par l'ordinateur."
-                    : "Aucun clavier sélectionné : choisissez votre clavier MIDI USB ci-dessous."
-                color: controller.midi_input !== "" ? root.accent : root.warning
-                font.pixelSize: 12
-                wrapMode: Text.WordWrap
+                Layout.topMargin: 4
+                spacing: 8
+
+                StatusChip {
+                    text: controller.midi_input !== ""
+                        ? (controller.midi_input_label !== "" ? controller.midi_input_label : "Clavier connecté")
+                        : "Aucun clavier"
+                    ok: controller.midi_input !== ""
+                }
+
+                StatusChip {
+                    text: root.latencyMs.toFixed(1) + " ms"
+                    ok: root.latencyMs <= 12
+                }
+
+                StatusChip {
+                    text: controller.active_voices + " voix"
+                    ok: controller.underruns === 0
+                }
+
+                Item { Layout.fillWidth: true }
             }
         }
 
         RowLayout {
             Layout.fillWidth: true
             spacing: 10
-            TabButton { text: "Clavier MIDI"; selected: root.currentTab === 0; onClicked: root.currentTab = 0 }
-            TabButton { text: "FluidSynth"; selected: root.currentTab === 1; onClicked: root.currentTab = 1 }
+            TabButton { text: "Clavier MIDI"; Layout.fillWidth: true; selected: root.currentTab === 0; onClicked: root.currentTab = 0 }
+            TabButton { text: "FluidSynth"; Layout.fillWidth: true; selected: root.currentTab === 1; onClicked: root.currentTab = 1 }
         }
 
         StackLayout {
@@ -400,7 +446,7 @@ ApplicationWindow {
 
                             Text {
                                 Layout.fillWidth: true
-                                text: "Périphérique d'entrée ALSA sequencer lu en temps réel : notes, vélocité et changements de programme vers FluidSynth."
+                                text: "Notes, vélocité et changements de programme lus en temps réel."
                                 color: root.muted
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
@@ -409,18 +455,28 @@ ApplicationWindow {
                             FieldLabel { text: "Entrée MIDI" }
 
                             StyledCombo {
+                                id: midiCombo
                                 Layout.fillWidth: true
                                 textRole: "label"
                                 valueRole: "id"
                                 model: root.midiInputs
                                 currentIndex: root.midiIndex()
                                 onActivated: controller.apply_midi_input(currentValue)
+                                contentItem: Text {
+                                    leftPadding: 14
+                                    rightPadding: 30
+                                    text: midiCombo.currentIndex >= 0 ? midiCombo.displayText : "Aucun clavier détecté"
+                                    color: midiCombo.currentIndex >= 0 ? root.text : root.muted
+                                    font: midiCombo.font
+                                    verticalAlignment: Text.AlignVCenter
+                                    elide: Text.ElideRight
+                                }
                             }
 
                             Text {
                                 visible: root.midiInputs.length === 0
                                 Layout.fillWidth: true
-                                text: "Aucune entrée MIDI détectée. Branchez le clavier USB, puis « Rafraîchir »."
+                                text: "Branchez le clavier USB : il est repris automatiquement."
                                 color: root.warning
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
@@ -455,7 +511,7 @@ ApplicationWindow {
 
                                     Text {
                                         Layout.fillWidth: true
-                                        text: " Désactivé par défaut : le son interne du clavier est coupé, seul FluidSynth sonne. Activé : le clavier garde son son direct. Envoi CC 122 (B0 7A 00 / 7F) via abonnement ALSA, repli RawMIDI hw:N,0,0 / amidi — le statut confirme la cible réellement touchée."
+                                        text: "Coupé (par défaut) : seul FluidSynth sonne. Activé : le clavier garde aussi son son direct."
                                         color: root.muted
                                         font.pixelSize: 12
                                         wrapMode: Text.WordWrap
@@ -481,7 +537,7 @@ ApplicationWindow {
 
                             Text {
                                 Layout.fillWidth: true
-                                text: "Si le clavier devient muet après un changement de Local control, cette action réabonne l'entrée MIDI, renvoie Local On au clavier et réinitialise ses contrôleurs, sans redémarrer l'application."
+                                text: "Clavier muet après un changement de Local control ? Cette action le remet en service sans redémarrer."
                                 color: root.muted
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
@@ -512,7 +568,7 @@ ApplicationWindow {
 
                             Text {
                                 Layout.fillWidth: true
-                                text: "Vide = sortie par défaut du système (PipeWire / PulseAudio / ALSA)."
+                                text: "Vide = sortie du système (PipeWire / PulseAudio / ALSA)."
                                 color: root.muted
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
@@ -549,12 +605,10 @@ ApplicationWindow {
 
                             Text {
                                 Layout.fillWidth: true
-                                text: "Latence de sortie visée : " + root.latencyMs.toFixed(1) + " ms ("
+                                text: "Latence visée : " + root.latencyMs.toFixed(1) + " ms ("
                                       + controller.buffer_frames + " échantillons à "
-                                      + controller.sample_rate + " Hz). Le tampon est imposé au pilote ; "
-                                      + "PipeWire reçoit PIPEWIRE_LATENCY=" + controller.buffer_frames
-                                      + "/" + controller.sample_rate
-                                      + ". Plus petit = plus réactif, mais risque de craquements."
+                                      + controller.sample_rate + " Hz). Plus petit = plus réactif, "
+                                      + "mais risque de craquements."
                                 color: root.latencyMs > 12 ? root.warning : root.muted
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
@@ -601,7 +655,7 @@ ApplicationWindow {
 
                             Text {
                                 Layout.fillWidth: true
-                                text: "Fichiers .sf2 / .sf3 chargés dans FluidSynth. Le SoundFont actif fournit les instruments du clavier."
+                                text: "Le SoundFont actif fournit les instruments du clavier."
                                 color: root.muted
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
@@ -804,7 +858,7 @@ ApplicationWindow {
                             SectionTitle { text: "Préréglages" }
                             Text {
                                 Layout.fillWidth: true
-                                text: "Applique un jeu d'effets complet d'un seul geste. Les curseurs ci-dessous restent modifiables ensuite."
+                                text: "Applique un jeu d'effets complet ; les curseurs restent modifiables."
                                 color: root.muted
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
@@ -833,7 +887,7 @@ ApplicationWindow {
 
                             Text {
                                 Layout.fillWidth: true
-                                text: "Vos propres presets : enregistrez le réglage courant sous un nom, il est conservé d'une session à l'autre."
+                                text: "Enregistrez le réglage courant sous un nom, conservé entre les sessions."
                                 color: root.muted
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
@@ -918,7 +972,7 @@ ApplicationWindow {
                             SectionTitle { text: "Réverbération" }
                             Text {
                                 Layout.fillWidth: true
-                                text: "Effet temps réel FluidSynth (synth.reverb.*). Coupé par défaut : activez-le pour entendre la réverbération du synthétiseur."
+                                text: "Réverbération FluidSynth en temps réel. Coupée par défaut."
                                 color: root.muted
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
@@ -978,7 +1032,7 @@ ApplicationWindow {
                             SectionTitle { text: "Synthétiseur" }
                             Text {
                                 Layout.fillWidth: true
-                                text: "Paramètres globaux FluidSynth, appliqués en temps réel (façon qsynth). Le gain et la sortie audio restent dans l'onglet « Clavier MIDI »."
+                                text: "Paramètres globaux appliqués en temps réel ; gain et sortie restent dans l'onglet Clavier MIDI."
                                 color: root.muted
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
@@ -1018,8 +1072,8 @@ ApplicationWindow {
                             Text {
                                 Layout.fillWidth: true
                                 text: controller.underruns > 0
-                                    ? "Le pilote signale des défauts de tampon : augmentez la taille de tampon dans l'onglet Clavier MIDI, ou réduisez la polyphonie / les effets."
-                                    : "Aucun défaut de tampon signalé. Si le son craque quand même, augmentez le tampon."
+                                    ? "Défauts de tampon : augmentez le tampon, ou réduisez polyphonie et effets."
+                                    : "Aucun défaut de tampon. Si le son craque, augmentez le tampon."
                                 color: controller.underruns > 0 ? root.warning : root.muted
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
@@ -1036,20 +1090,38 @@ ApplicationWindow {
             }
         }
 
-        Text {
+        Rectangle {
             Layout.fillWidth: true
-            text: controller.status_text
-            color: root.muted
-            font.pixelSize: 12
-            wrapMode: Text.WordWrap
-        }
+            implicitHeight: statusRow.implicitHeight + 16
+            radius: 14
+            color: root.surfaceAlt
+            border.width: 1
+            border.color: root.border
 
-        Text {
-            Layout.fillWidth: true
-            text: "qfluidsynth-mobile 0.1 · FluidSynth + CPAL + ALSA"
-            color: root.border
-            font.pixelSize: 11
-            horizontalAlignment: Text.AlignHCenter
+            RowLayout {
+                id: statusRow
+                anchors.fill: parent
+                anchors.leftMargin: 14
+                anchors.rightMargin: 14
+                spacing: 10
+
+                Rectangle {
+                    width: 7
+                    height: 7
+                    radius: 4
+                    color: root.statusWarns ? root.warning : root.accent
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    text: controller.status_text
+                    color: root.statusWarns ? root.warning : root.muted
+                    font.pixelSize: 11
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                }
+            }
         }
     }
 
