@@ -42,6 +42,7 @@ pub mod qobject {
         #[qproperty(i32, underruns)]
         #[qproperty(i32, active_voices)]
         #[qproperty(i32, peak_voices)]
+        #[qproperty(QString, notes_json)]
         type MidiController = super::MidiControllerRust;
 
         #[qinvokable]
@@ -122,6 +123,9 @@ pub mod qobject {
         #[qinvokable]
         fn restore_keyboard(self: Pin<&mut MidiController>);
 
+        #[qinvokable]
+        fn refresh_notes(self: Pin<&mut MidiController>);
+
     }
 
     impl cxx_qt::Threading for MidiController {}
@@ -135,7 +139,7 @@ use alsa;
 use cxx_qt::CxxQtType;
 use cxx_qt_lib::QString;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Instruments General MIDI proposés dans l'interface (programme 0–127).
@@ -154,6 +158,52 @@ pub const INSTRUMENTS: &[(&str, u8)] = &[
     ("Steel Drum", 114),
     ("Cymbale inversée", 119),
 ];
+
+/// Notes tenues, partagées entre le fil MIDI et l'interface : un bit par
+/// touche, sans verrou, pour ne jamais ralentir la lecture des évènements.
+#[derive(Default)]
+struct NoteState {
+    low: AtomicU64,
+    high: AtomicU64,
+}
+
+impl NoteState {
+    /// Découpe une touche en (mot de bits, masque) : 0–63 puis 64–127.
+    fn slot(&self, note: u8) -> (&AtomicU64, u64) {
+        let note = note.min(127);
+        if note < 64 {
+            (&self.low, 1u64 << note)
+        } else {
+            (&self.high, 1u64 << (note - 64))
+        }
+    }
+
+    fn press(&self, note: u8) {
+        let (word, mask) = self.slot(note);
+        word.fetch_or(mask, Ordering::Relaxed);
+    }
+
+    fn release(&self, note: u8) {
+        let (word, mask) = self.slot(note);
+        word.fetch_and(!mask, Ordering::Relaxed);
+    }
+
+    fn clear(&self) {
+        self.low.store(0, Ordering::Relaxed);
+        self.high.store(0, Ordering::Relaxed);
+    }
+
+    fn notes(&self) -> Vec<u8> {
+        let low = self.low.load(Ordering::Relaxed);
+        let high = self.high.load(Ordering::Relaxed);
+        (0u8..128)
+            .filter(|note| {
+                let bit = if *note < 64 { low >> note } else { high >> (note - 64) };
+                bit & 1 == 1
+            })
+            .collect()
+    }
+}
 
 /// Préréglages d'effets exposés à l'interface (nom + description).
 fn fx_presets_json() -> String {
@@ -236,6 +286,7 @@ pub struct MidiControllerRust {
     underruns: i32,
     active_voices: i32,
     peak_voices: i32,
+    notes_json: QString,
 
     settings: Settings,
     audio: Option<SynthAudio>,
@@ -256,6 +307,11 @@ pub struct MidiControllerRust {
     /// nombre de contrôles consécutifs sans progrès.
     last_frames: u64,
     stalled_polls: u32,
+    /// Touches actuellement enfoncées sur le clavier, lues par le clavier
+    /// visuel de l'interface.
+    notes: Arc<NoteState>,
+    /// Dernière liste publiée : l'interface n'est réécrite que sur changement.
+    last_notes: Vec<u8>,
 }
 
 impl Default for MidiControllerRust {
@@ -303,6 +359,7 @@ impl Default for MidiControllerRust {
             underruns: 0,
             active_voices: 0,
             peak_voices: 0,
+            notes_json: QString::from("[]"),
             settings: config.settings,
             audio: None,
             commands: crate::audio::CommandSender::default(),
@@ -313,6 +370,8 @@ impl Default for MidiControllerRust {
             last_midi_inputs: Vec::new(),
             last_frames: 0,
             stalled_polls: 0,
+            notes: Arc::new(NoteState::default()),
+            last_notes: Vec::new(),
         }
     }
 }
@@ -574,6 +633,9 @@ impl qobject::MidiController {
             return;
         }
         self.as_mut().rust_mut().last_midi_inputs = current.clone();
+        // Un clavier débranché n'enverra plus les Note off de ses touches :
+        // sans cela elles resteraient allumées sur le clavier visuel.
+        self.as_mut().rust_mut().notes.clear();
         let json: Vec<serde_json::Value> = current
             .iter()
             .map(|(id, label)| serde_json::json!({ "id": id, "label": label }))
@@ -626,6 +688,19 @@ impl qobject::MidiController {
         self.as_mut().set_active_voices(active);
         self.as_mut().set_peak_voices(peak);
         self.as_mut().check_stream_health();
+    }
+
+    /// Appelé par le Timer rapide du clavier visuel : publie les touches
+    /// enfoncées seulement quand la liste a changé, pour ne pas repeindre
+    /// 88 touches trente fois par seconde sans raison.
+    pub fn refresh_notes(mut self: Pin<&mut Self>) {
+        let notes = self.rust().notes.notes();
+        if notes == self.rust().last_notes {
+            return;
+        }
+        let json = serde_json::to_string(&notes).unwrap_or_else(|_| "[]".to_string());
+        self.as_mut().rust_mut().last_notes = notes;
+        self.as_mut().set_notes_json(QString::from(&json));
     }
 
     /// Un flux qui ne rend plus aucune trame est mort (périphérique perdu,
@@ -696,6 +771,9 @@ impl qobject::MidiController {
             }
         }
         self.as_mut().persist();
+        // CC123 a coupé le son : le clavier visuel ne doit plus montrer de
+        // touche tenue.
+        self.as_mut().rust_mut().notes.clear();
         let message = "Clavier rétabli : Local On, contrôleurs réinitialisés, notes coupées.";
         eprintln!("{message}");
         self.as_mut().set_status_text(QString::from(message));
@@ -834,6 +912,8 @@ impl qobject::MidiController {
         if let Some(handle) = self.as_mut().rust_mut().midi_thread.take() {
             let _ = handle.join();
         }
+        // Les touches de l'ancienne entrée ne sont plus tenues par personne.
+        self.as_mut().rust_mut().notes.clear();
 
         let id = id.to_string();
         // Le libellé est retenu : il survit au rebranchement, contrairement à
@@ -856,6 +936,7 @@ impl qobject::MidiController {
             let _ = self.as_mut().rust_mut().ensure_audio();
             {
                 let producer = self.rust().commands.clone();
+                let held = Arc::clone(&self.rust().notes);
                 let stop = Arc::new(AtomicBool::new(false));
                 let stop_clone = Arc::clone(&stop);
                 let id_for_thread = id.clone();
@@ -910,14 +991,17 @@ impl qobject::MidiController {
                                         alsa::seq::EventType::Noteon => {
                                             if let Some(n) = ev.get_data::<EvNote>() {
                                                 if n.velocity == 0 {
+                                                    held.release(n.note);
                                                     producer.push(AudioCommand::MidiNoteOff { channel: n.channel, note: n.note });
                                                 } else {
+                                                    held.press(n.note);
                                                     producer.push(AudioCommand::MidiNoteOn { channel: n.channel, note: n.note, velocity: n.velocity });
                                                 }
                                             }
                                         }
                                         alsa::seq::EventType::Noteoff => {
                                             if let Some(n) = ev.get_data::<EvNote>() {
+                                                held.release(n.note);
                                                 producer.push(AudioCommand::MidiNoteOff { channel: n.channel, note: n.note });
                                             }
                                         }
@@ -929,6 +1013,7 @@ impl qobject::MidiController {
                                         alsa::seq::EventType::Controller => {
                                             if let Some(c) = ev.get_data::<EvCtrl>() {
                                                 if c.param == 120 || c.param == 123 {
+                                                    held.clear();
                                                     producer.push(AudioCommand::MidiAllNotesOff);
                                                 }
                                             }
@@ -1091,5 +1176,24 @@ impl qobject::MidiController {
         if let Err(err) = crate::storage::save(&config) {
             self.as_mut().set_status_text(QString::from(&err));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NoteState;
+
+    #[test]
+    fn notes_span_both_bit_words() {
+        let state = NoteState::default();
+        for note in [0u8, 63, 64, 127] {
+            state.press(note);
+        }
+        assert_eq!(state.notes(), vec![0, 63, 64, 127]);
+        state.release(64);
+        state.release(63);
+        assert_eq!(state.notes(), vec![0, 127]);
+        state.clear();
+        assert!(state.notes().is_empty());
     }
 }

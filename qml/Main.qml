@@ -69,6 +69,15 @@ ApplicationWindow {
     // Un statut qui contient de quoi alerter (échec, clavier absent) allume la
     // pastille en ambre plutôt qu'en teal.
     readonly property bool statusWarns: /✗|non détecté|impossible|échou|perdu|muet/.test(controller.status_text)
+    readonly property var playedNotes: {
+        try { var p = JSON.parse(controller.notes_json || "[]"); return p instanceof Array ? p : [] } catch (e) { return [] }
+    }
+    readonly property string playedLabel: {
+        if (playedNotes.length === 0)
+            return "Aucune note tenue."
+        var sorted = playedNotes.slice().sort(function (a, b) { return a - b })
+        return sorted.map(function (note) { return root.noteName(note) }).join(" · ")
+    }
     readonly property var interpLabels: ["Aucune", "Linéaire", "4e ordre", "7e ordre"]
     readonly property var interpValues: [0, 1, 4, 7]
 
@@ -98,6 +107,12 @@ ApplicationWindow {
         return parts[parts.length - 1] || ("" + path)
     }
 
+    // Nom français d'une note MIDI : 60 devient « Do4 ».
+    function noteName(note) {
+        var names = ["Do", "Do♯", "Ré", "Ré♯", "Mi", "Fa", "Fa♯", "Sol", "Sol♯", "La", "La♯", "Si"]
+        return names[note % 12] + (Math.floor(note / 12) - 1)
+    }
+
     MidiController {
         id: controller
     }
@@ -111,6 +126,15 @@ ApplicationWindow {
             controller.refresh_audio_stats()
             controller.poll_device_changes()
         }
+    }
+
+    // Suit les touches enfoncées pour le clavier visuel : 30 ms donnent une
+    // réponse immédiate, et le pont ne publie que sur changement réel.
+    Timer {
+        interval: 30
+        running: root.visible && root.currentTab === 0
+        repeat: true
+        onTriggered: controller.refresh_notes()
     }
 
     Component.onCompleted: {
@@ -205,6 +229,60 @@ ApplicationWindow {
                 font.pixelSize: 11
                 elide: Text.ElideRight
                 Layout.maximumWidth: 150
+            }
+        }
+    }
+
+    // Clavier de 88 touches (A0–C8) : chaque note reçue allume sa touche, ce
+    // qui montre d'un coup d'œil la note et sa hauteur sur toute l'étendue.
+    component PianoKeyboard: Item {
+        id: piano
+
+        property var notes: []
+        property int lowestNote: 21   // A0
+        property int highestNote: 108 // C8
+
+        implicitHeight: 92
+        readonly property real whiteWidth: width / 52
+        readonly property real blackWidth: Math.max(3, whiteWidth * 0.62)
+        readonly property var allKeys: {
+            var keys = []
+            var white = 0
+            for (var note = piano.lowestNote; note <= piano.highestNote; ++note) {
+                var semitone = note % 12
+                var black = semitone === 1 || semitone === 3 || semitone === 6
+                    || semitone === 8 || semitone === 10
+                keys.push({ note: note, black: black, whiteBefore: white })
+                if (!black)
+                    white += 1
+            }
+            return keys
+        }
+
+        function isDown(note) {
+            return notes.indexOf(note) >= 0
+        }
+
+        Repeater {
+            model: piano.allKeys.filter(function (key) { return !key.black })
+            delegate: Rectangle {
+                x: modelData.whiteBefore * piano.whiteWidth
+                width: piano.whiteWidth - 1
+                height: piano.height
+                color: piano.isDown(modelData.note) ? root.accent : "#d7e0ec"
+            }
+        }
+
+        Repeater {
+            model: piano.allKeys.filter(function (key) { return key.black })
+            delegate: Rectangle {
+                x: modelData.whiteBefore * piano.whiteWidth - piano.blackWidth / 2
+                width: piano.blackWidth
+                height: piano.height * 0.62
+                radius: 2
+                color: piano.isDown(modelData.note) ? root.accent : "#0a0d13"
+                border.width: 1
+                border.color: piano.isDown(modelData.note) ? root.accent : root.border
             }
         }
     }
@@ -431,6 +509,44 @@ ApplicationWindow {
                     y: 4
                     width: parent.width
                     spacing: 12
+
+                    // ── Clavier visuel ─────────────────────────────────────────
+                    Card {
+                        implicitHeight: visualColumn.implicitHeight + 32
+
+                        ColumnLayout {
+                            id: visualColumn
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 10
+
+                            SectionTitle { text: "Notes jouées" }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                implicitHeight: piano.implicitHeight + 16
+                                radius: 10
+                                color: root.bg
+                                border.width: 1
+                                border.color: root.border
+
+                                PianoKeyboard {
+                                    id: piano
+                                    anchors.fill: parent
+                                    anchors.margins: 8
+                                    notes: root.playedNotes
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: root.playedLabel
+                                color: root.playedNotes.length === 0 ? root.muted : root.accent
+                                font.pixelSize: 12
+                                elide: Text.ElideRight
+                            }
+                        }
+                    }
 
                     // ── Clavier MIDI ───────────────────────────────────────────
                     Card {
