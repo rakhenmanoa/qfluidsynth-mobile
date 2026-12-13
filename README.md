@@ -43,8 +43,9 @@ sortie audio choisie.
 - **Entrée MIDI** : sélection du périphérique d'entrée ALSA (clavier USB…),
   notes on/off avec vélocité, changements de programme et all-notes-off
   transmis à FluidSynth.
-- **Clavier visuel** : un clavier de 88 touches (A0–C8) affiche en temps réel
-  les notes tenues, avec leur nom sous le clavier. Il est aussi jouable à la
+- **Clavier visuel** : un onglet lui est dédié ; les 88 touches (A0–C8) y sont
+  dessinées à la verticale, la plus grave en bas, et s'allument en temps réel
+  avec le nom des notes tenues sous le clavier. Il est aussi jouable à la
   souris (clic et glissando), sans clavier MIDI branché. All-notes-off et
   débranchement éteignent les touches.
 - **Local control on/off** (activé par défaut, désactivable dans l'application) : envoi du CC 122 (`B0 7A 00` = Off, `B0 7A 7F` = On) au clavier via un abonnement ALSA sequencer au port writable du clavier, avec repli RawMIDI `hw:N,0,0` puis `amidi -p hw:N,0,0 -S "B0 7A xx"`. Désactivé, le son direct du clavier est coupé et seul l'ordinateur sonne ; activé, le clavier garde son son interne. Le statut confirme la cible réellement touchée (ex. `Local Off envoyé à Yamaha (hw:1,0,0) …`).

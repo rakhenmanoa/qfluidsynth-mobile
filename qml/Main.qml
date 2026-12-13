@@ -129,10 +129,11 @@ ApplicationWindow {
     }
 
     // Suit les touches enfoncées pour le clavier visuel : 30 ms donnent une
-    // réponse immédiate, et le pont ne publie que sur changement réel.
+    // réponse immédiate, et le pont ne publie que sur changement réel. Le
+    // clavier a son propre onglet, c'est lui qu'on interroge.
     Timer {
         interval: 30
-        running: root.visible && root.currentTab === 0
+        running: root.visible && root.currentTab === 1
         repeat: true
         onTriggered: controller.refresh_notes()
     }
@@ -233,8 +234,11 @@ ApplicationWindow {
         }
     }
 
-    // Clavier de 88 touches (A0–C8) : chaque note reçue allume sa touche, ce
-    // qui montre d'un coup d'œil la note et sa hauteur sur toute l'étendue.
+    // Clavier de 88 touches (A0–C8) dessiné à la verticale : les blanches sont
+    // des bandes horizontales empilées, la plus grave en bas, et les noires des
+    // bandes deux fois plus courtes qui débordent à gauche. En portrait, chaque
+    // touche gagne ainsi toute la largeur au lieu des quelques pixels qu'un
+    // clavier horizontal ne lui laisse dans 420 px.
     // Les touches répondent au pointeur : cliquer joue la note, glisser d'une
     // touche à l'autre enchaîne les notes comme sur un vrai clavier.
     component PianoKeyboard: Item {
@@ -248,9 +252,10 @@ ApplicationWindow {
         signal notePressed(int note)
         signal noteReleased(int note)
 
-        implicitHeight: 92
-        readonly property real whiteWidth: width / 52
-        readonly property real blackWidth: Math.max(3, whiteWidth * 0.62)
+        implicitHeight: 360
+        readonly property real whiteHeight: height / 52
+        readonly property real blackHeight: Math.max(3, whiteHeight * 0.62)
+        readonly property real blackWidth: width * 0.62
         readonly property var allKeys: {
             var keys = []
             var white = 0
@@ -271,27 +276,33 @@ ApplicationWindow {
             return notes.indexOf(note) >= 0
         }
 
-        // Touche sous le pointeur : les noires passent devant les blanches,
-        // mais seulement sur leur hauteur réelle en haut du clavier.
+        // Ordonnée d'une touche blanche : la plus grave touche le bas, comme
+        // sur une portée, et C8 finit en haut.
+        function whiteY(whiteBefore) {
+            return height - (whiteBefore + 1) * whiteHeight
+        }
+
+        // Touche sous le pointeur : la bande de gauche est réservée aux noires,
+        // qui ne couvrent que leur hauteur réelle.
         function noteAt(px, py) {
-            var x = Math.max(0, Math.min(px, width - 0.01))
-            if (py <= height * 0.62) {
+            var y = Math.max(0, Math.min(py, height - 0.01))
+            if (px <= blackWidth) {
                 for (var i = 0; i < blackKeys.length; ++i) {
-                    var left = blackKeys[i].whiteBefore * whiteWidth - blackWidth / 2
-                    if (x >= left && x <= left + blackWidth)
+                    var top = height - blackKeys[i].whiteBefore * whiteHeight - blackHeight / 2
+                    if (y >= top && y <= top + blackHeight)
                         return blackKeys[i].note
                 }
             }
-            var index = Math.floor(x / whiteWidth)
+            var index = Math.floor((height - y) / whiteHeight)
             return index >= 0 && index < whiteKeys.length ? whiteKeys[index].note : -1
         }
 
         Repeater {
             model: piano.whiteKeys
             delegate: Rectangle {
-                x: modelData.whiteBefore * piano.whiteWidth
-                width: piano.whiteWidth - 1
-                height: piano.height
+                y: piano.whiteY(modelData.whiteBefore)
+                width: piano.width
+                height: piano.whiteHeight - 1
                 color: piano.isDown(modelData.note) ? root.accent : "#d7e0ec"
             }
         }
@@ -299,9 +310,9 @@ ApplicationWindow {
         Repeater {
             model: piano.blackKeys
             delegate: Rectangle {
-                x: modelData.whiteBefore * piano.whiteWidth - piano.blackWidth / 2
+                y: piano.height - modelData.whiteBefore * piano.whiteHeight - piano.blackHeight / 2
                 width: piano.blackWidth
-                height: piano.height * 0.62
+                height: piano.blackHeight
                 radius: 2
                 color: piano.isDown(modelData.note) ? root.accent : "#0a0d13"
                 border.width: 1
@@ -584,7 +595,8 @@ ApplicationWindow {
             Layout.fillWidth: true
             spacing: 10
             TabButton { text: "Clavier MIDI"; Layout.fillWidth: true; selected: root.currentTab === 0; onClicked: root.currentTab = 0 }
-            TabButton { text: "FluidSynth"; Layout.fillWidth: true; selected: root.currentTab === 1; onClicked: root.currentTab = 1 }
+            TabButton { text: "Notes jouées"; Layout.fillWidth: true; selected: root.currentTab === 1; onClicked: root.currentTab = 1 }
+            TabButton { text: "FluidSynth"; Layout.fillWidth: true; selected: root.currentTab === 2; onClicked: root.currentTab = 2 }
         }
 
         StackLayout {
@@ -607,48 +619,6 @@ ApplicationWindow {
                     y: 4
                     width: parent.width
                     spacing: 12
-
-                    // ── Clavier visuel ─────────────────────────────────────────
-                    Card {
-                        implicitHeight: visualColumn.implicitHeight + 32
-
-                        ColumnLayout {
-                            id: visualColumn
-                            anchors.fill: parent
-                            anchors.margins: 16
-                            spacing: 10
-
-                            SectionTitle { text: "Notes jouées" }
-
-                            Rectangle {
-                                Layout.fillWidth: true
-                                implicitHeight: piano.implicitHeight + 16
-                                radius: 10
-                                color: root.bg
-                                border.width: 1
-                                border.color: root.border
-
-                                PianoKeyboard {
-                                    id: piano
-                                    anchors.fill: parent
-                                    anchors.margins: 8
-                                    notes: root.playedNotes
-                                    onNotePressed: function (note) { controller.play_note(note, 100) }
-                                    onNoteReleased: function (note) { controller.release_note(note) }
-                                }
-                            }
-
-                            Text {
-                                Layout.fillWidth: true
-                                text: root.playedNotes.length === 0
-                                      ? "Aucune note tenue — jouez au clavier ou à la souris."
-                                      : root.playedLabel
-                                color: root.playedNotes.length === 0 ? root.muted : root.accent
-                                font.pixelSize: 12
-                                elide: Text.ElideRight
-                            }
-                        }
-                    }
 
                     // ── Clavier MIDI ───────────────────────────────────────────
                     Card {
@@ -1049,7 +1019,58 @@ ApplicationWindow {
                             }
                         }
 
-            // ── Onglet 1 : FluidSynth (effets + paramètres, façon qsynth) ──
+            // ── Onglet 1 : clavier visuel, à la verticale ──────────────────
+            Card {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.margins: 16
+                    spacing: 10
+
+                    SectionTitle { text: "Notes jouées" }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: "Touches tenues, et jouables à la souris. A0 en bas, C8 en haut."
+                        color: root.muted
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        Layout.minimumHeight: 240
+                        radius: 10
+                        color: root.bg
+                        border.width: 1
+                        border.color: root.border
+
+                        PianoKeyboard {
+                            id: piano
+                            anchors.fill: parent
+                            anchors.margins: 8
+                            notes: root.playedNotes
+                            onNotePressed: function (note) { controller.play_note(note, 100) }
+                            onNoteReleased: function (note) { controller.release_note(note) }
+                        }
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: root.playedNotes.length === 0
+                              ? "Aucune note tenue — jouez au clavier ou à la souris."
+                              : root.playedLabel
+                        color: root.playedNotes.length === 0 ? root.muted : root.accent
+                        font.pixelSize: 12
+                        elide: Text.ElideRight
+                    }
+                }
+            }
+
+            // ── Onglet 2 : FluidSynth (effets + paramètres, façon qsynth) ──
             Flickable {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
