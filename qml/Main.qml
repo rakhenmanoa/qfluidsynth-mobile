@@ -69,6 +69,28 @@ ApplicationWindow {
     // Un statut qui contient de quoi alerter (échec, clavier absent) allume la
     // pastille en ambre plutôt qu'en teal.
     readonly property bool statusWarns: /✗|non détecté|impossible|échou|perdu|muet/.test(controller.status_text)
+    // Le statut est une information fugace : il s'efface après quelques
+    // secondes pour rendre la place aux cartes. Un message d'alerte, lui,
+    // reste affiché tant qu'il décrit un problème.
+    readonly property int statusLifetime: 6
+    property string statusMessage: controller.status_text
+    property bool statusVisible: statusMessage !== ""
+
+    // start()/stop() à la main : restart() démarre le compte à rebours même
+    // quand un avertissement doit rester affiché, ce qui effaçait l'alerte.
+    onStatusMessageChanged: {
+        root.statusVisible = root.statusMessage !== ""
+        statusTimer.stop()
+        if (root.statusVisible && !root.statusWarns)
+            statusTimer.start()
+    }
+
+    Timer {
+        id: statusTimer
+        interval: root.statusLifetime * 1000
+        repeat: false
+        onTriggered: root.statusVisible = false
+    }
     readonly property var playedNotes: {
         try { var p = JSON.parse(controller.notes_json || "[]"); return p instanceof Array ? p : [] } catch (e) { return [] }
     }
@@ -1331,6 +1353,7 @@ ApplicationWindow {
 
         Rectangle {
             Layout.fillWidth: true
+            visible: root.statusVisible
             implicitHeight: statusRow.implicitHeight + 16
             radius: 14
             color: root.surfaceAlt
