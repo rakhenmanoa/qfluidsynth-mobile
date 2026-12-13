@@ -412,6 +412,40 @@ ApplicationWindow {
         }
     }
 
+    // Interrupteur lisible d'un coup d'œil : le style Basic dessine la piste
+    // active avec `palette.dark`, ici la couleur du fond, d'où un « on »
+    // invisible. Piste teal quand il est actif, bouton qui glisse à droite.
+    component StyledSwitch: Switch {
+        id: toggle
+
+        implicitWidth: 52
+        implicitHeight: 30
+        padding: 0
+
+        background: Rectangle {
+            y: (toggle.height - height) / 2
+            width: toggle.width
+            height: 30
+            radius: height / 2
+            color: toggle.checked ? root.accent : root.field
+            border.width: 1
+            border.color: toggle.checked ? root.accent : root.border
+            Behavior on color { ColorAnimation { duration: 120 } }
+        }
+
+        indicator: Rectangle {
+            x: toggle.checked ? toggle.width - width - 3 : 3
+            y: (toggle.height - height) / 2
+            width: 24
+            height: 24
+            radius: height / 2
+            color: toggle.checked ? root.bg : root.text
+            border.width: toggle.checked ? 0 : 1
+            border.color: root.border
+            Behavior on x { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+        }
+    }
+
     // ── Onglets ────────────────────────────────────────────────────────
     component TabButton: Rectangle {
         id: tabButton
@@ -493,7 +527,7 @@ ApplicationWindow {
         }
         Item { Layout.fillWidth: true }
 
-        Switch {
+        StyledSwitch {
             checked: fxSwitchRow.checked
             onToggled: {
                 fxSwitchRow.toggledFx(checked)
@@ -695,14 +729,14 @@ ApplicationWindow {
 
                                     Text {
                                         Layout.fillWidth: true
-                                        text: "Coupé (par défaut) : seul FluidSynth sonne. Activé : le clavier garde aussi son son direct."
+                                        text: "Activé (par défaut) : le clavier garde aussi son son direct. Coupé : seul FluidSynth sonne."
                                         color: root.muted
                                         font.pixelSize: 12
                                         wrapMode: Text.WordWrap
                                     }
                                 }
 
-                                Switch {
+                                StyledSwitch {
                                     checked: controller.local_control
                                     onToggled: {
                                         controller.apply_local_control(checked)

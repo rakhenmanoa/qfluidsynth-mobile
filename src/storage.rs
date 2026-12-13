@@ -99,11 +99,12 @@ fn default_gain() -> f32 {
 }
 
 fn default_local_control() -> bool {
-    // Désactivé par défaut : dès la première connexion, seul
-    // l'ordinateur sonne (pas de double son). L'utilisateur peut
-    // l'activer depuis le panneau « Local control » ; le réglage
-    // est ensuite persisté comme n'importe quel autre.
-    false
+    // Activé par défaut : le clavier garde son son direct, comme un
+    // instrument branché sur une sono, et il sonne même si le moteur audio
+    // n'est pas encore prêt. On le coupe depuis le panneau « Local control »
+    // pour n'entendre que FluidSynth (pas de double son) ; le réglage est
+    // ensuite persisté comme n'importe quel autre.
+    true
 }
 
 impl Default for Settings {
@@ -117,7 +118,7 @@ impl Default for Settings {
             midi_input: String::new(),
             midi_input_label: String::new(),
             gain: crate::audio::DEFAULT_GAIN,
-            local_control: false,
+            local_control: default_local_control(),
             program: 0,
             fx: crate::audio::SynthFxOptions::default(),
             sample_rate: crate::audio::DEFAULT_SAMPLE_RATE,
@@ -415,7 +416,7 @@ mod tests {
         std::fs::write(&path, r#"{"settings":{"gain":0.8}}"#).unwrap();
         let loaded = load_from(&path);
         assert!((loaded.settings.gain - 0.8).abs() < f32::EPSILON);
-        assert!(!loaded.settings.local_control);
+        assert!(loaded.settings.local_control);
         assert!(!loaded.settings.soundfonts.is_empty());
         let _ = std::fs::remove_file(path);
     }
