@@ -9,6 +9,7 @@ pub mod qobject {
         #[qobject]
         #[qml_element]
         #[qproperty(QString, status_text)]
+        #[qproperty(i32, status_seq)]
         #[qproperty(QString, soundfont_path)]
         #[qproperty(bool, soundfont_ok)]
         #[qproperty(QString, instruments_json)]
@@ -259,6 +260,9 @@ fn clean_path(raw: &str) -> String {
 
 pub struct MidiControllerRust {
     status_text: QString,
+    /// Compte des messages affichés : il change même quand le texte est
+    /// identique au précédent, ce que `status_text` ne fait pas.
+    status_seq: i32,
     soundfont_path: QString,
     soundfont_ok: bool,
     instruments_json: QString,
@@ -336,6 +340,7 @@ impl Default for MidiControllerRust {
 
         Self {
             status_text: QString::from(&status),
+            status_seq: 0,
             soundfont_path: QString::from(&config.settings.soundfont),
             soundfont_ok,
             instruments_json: QString::from(&instruments_json()),
@@ -443,6 +448,17 @@ impl MidiControllerRust {
 }
 
 impl qobject::MidiController {
+    /// Affiche un message d'état et signale sa nouveauté à l'interface, même
+    /// quand le texte est identique au précédent : la barre doit réapparaître
+    /// et son compte à rebours repartir (deux « Aperçu arrêté » de suite, par
+    /// exemple). `status_text` seul ne change pas dans ce cas, donc n'émet pas
+    /// de notification.
+    fn set_status(mut self: Pin<&mut Self>, message: QString) {
+        self.as_mut().set_status_text(message);
+        let seq = self.rust().status_seq.wrapping_add(1);
+        self.as_mut().set_status_seq(seq);
+    }
+
     pub fn start(mut self: Pin<&mut Self>) {
         if self.rust().started.swap(true, Ordering::SeqCst) {
             return;
@@ -459,7 +475,7 @@ impl qobject::MidiController {
             // apply_midi_input envoie déjà le CC122 enregistré : un seul envoi.
             self.as_mut().apply_midi_input(&QString::from(&midi_id));
         } else {
-            self.as_mut().set_status_text(QString::from(&crate::audio::describe_yamaha_port()));
+            self.as_mut().set_status(QString::from(&crate::audio::describe_yamaha_port()));
         }
     }
 
@@ -487,13 +503,13 @@ impl qobject::MidiController {
                     audio.start_preview(program, 4.0);
                 }
                 self.as_mut().set_soundfont_ok(true);
-                self.as_mut().set_status_text(QString::from(
+                self.as_mut().set_status(QString::from(
                     "Aperçu sonore (4 secondes)…",
                 ));
             }
             Err(err) => {
                 self.as_mut().set_soundfont_ok(false);
-                self.as_mut().set_status_text(QString::from(&err));
+                self.as_mut().set_status(QString::from(&err));
             }
         }
     }
@@ -503,7 +519,7 @@ impl qobject::MidiController {
             audio.stop_preview();
         }
         self.as_mut()
-            .set_status_text(QString::from("Aperçu arrêté."));
+            .set_status(QString::from("Aperçu arrêté."));
     }
 
     /// Note enfoncée depuis le clavier visuel : elle emprunte le même chemin
@@ -514,7 +530,7 @@ impl qobject::MidiController {
         let velocity = velocity.clamp(1, 127) as u8;
         if let Err(err) = self.as_mut().rust_mut().ensure_audio() {
             self.as_mut().set_soundfont_ok(false);
-            self.as_mut().set_status_text(QString::from(&err));
+            self.as_mut().set_status(QString::from(&err));
             return;
         }
         if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
@@ -592,7 +608,7 @@ impl qobject::MidiController {
         let name = name.to_string().trim().to_string();
         if name.is_empty() {
             self.as_mut()
-                .set_status_text(QString::from("Donnez un nom au preset avant de l'enregistrer."));
+                .set_status(QString::from("Donnez un nom au preset avant de l'enregistrer."));
             return;
         }
         let fx = self.rust().settings.fx;
@@ -608,7 +624,7 @@ impl qobject::MidiController {
         let json = custom_presets_json(&self.rust().settings.custom_presets);
         self.as_mut().set_custom_presets_json(QString::from(&json));
         self.as_mut().persist();
-        self.as_mut().set_status_text(QString::from(&format!(
+        self.as_mut().set_status(QString::from(&format!(
             "Preset « {name} » enregistré."
         )));
     }
@@ -643,7 +659,7 @@ impl qobject::MidiController {
         self.as_mut().apply_fx_options();
         self.as_mut().persist();
         self.as_mut()
-            .set_status_text(QString::from(&format!("Preset « {name} » appliqué.")));
+            .set_status(QString::from(&format!("Preset « {name} » appliqué.")));
     }
 
     pub fn delete_custom_preset(mut self: Pin<&mut Self>, index: i32) {
@@ -657,7 +673,7 @@ impl qobject::MidiController {
         let json = custom_presets_json(&self.rust().settings.custom_presets);
         self.as_mut().set_custom_presets_json(QString::from(&json));
         self.as_mut().persist();
-        self.as_mut().set_status_text(QString::from(&format!(
+        self.as_mut().set_status(QString::from(&format!(
             "Preset « {} » supprimé.",
             removed.name
         )));
@@ -707,9 +723,9 @@ impl qobject::MidiController {
             Some((id, label)) => {
                 self.as_mut().apply_midi_input(&QString::from(&id));
                 self.as_mut()
-                    .set_status_text(QString::from(&format!("Clavier rebranché : {label}")));
+                    .set_status(QString::from(&format!("Clavier rebranché : {label}")));
             }
-            None => self.as_mut().set_status_text(QString::from(
+            None => self.as_mut().set_status(QString::from(
                 "Clavier débranché — rebranchez-le, il sera repris automatiquement.",
             )),
         }
@@ -796,14 +812,14 @@ impl qobject::MidiController {
                     .as_ref()
                     .map(|audio| audio.describe())
                     .unwrap_or_default();
-                self.as_mut().set_status_text(QString::from(&format!(
+                self.as_mut().set_status(QString::from(&format!(
                     "Sortie audio relancée automatiquement : {described}."
                 )));
             }
             Err(err) => {
                 let backoff = (self.rust().rebuild_backoff_ms.max(1_500) * 2).min(30_000);
                 self.as_mut().rust_mut().rebuild_backoff_ms = backoff;
-                self.as_mut().set_status_text(QString::from(&format!(
+                self.as_mut().set_status(QString::from(&format!(
                     "Sortie audio perdue : {err} — nouvelle tentative dans {} s.",
                     backoff / 1000
                 )));
@@ -817,7 +833,7 @@ impl qobject::MidiController {
     pub fn restore_keyboard(mut self: Pin<&mut Self>) {
         let id = self.rust().settings.midi_input.clone();
         if id.is_empty() {
-            self.as_mut().set_status_text(QString::from(
+            self.as_mut().set_status(QString::from(
                 "Aucun clavier sélectionné : choisissez-le dans Entrée MIDI.",
             ));
             return;
@@ -832,7 +848,7 @@ impl qobject::MidiController {
         for (param, value) in [(121u8, 0u8), (123u8, 0u8)] {
             if let Err(err) = crate::audio::send_control_change(&id, param, value) {
                 self.as_mut()
-                    .set_status_text(QString::from(&format!("Clavier rétabli partiellement : {err}")));
+                    .set_status(QString::from(&format!("Clavier rétabli partiellement : {err}")));
                 return;
             }
         }
@@ -842,7 +858,7 @@ impl qobject::MidiController {
         self.as_mut().rust_mut().notes.clear();
         let message = "Clavier rétabli : Local On, contrôleurs réinitialisés, notes coupées.";
         eprintln!("{message}");
-        self.as_mut().set_status_text(QString::from(message));
+        self.as_mut().set_status(QString::from(message));
     }
 
     pub fn apply_buffer_frames(mut self: Pin<&mut Self>, frames: i32) {
@@ -890,11 +906,11 @@ impl qobject::MidiController {
                 if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
                     audio.midi_program_change(0, program);
                 }
-                self.as_mut().set_status_text(QString::from(&format!(
+                self.as_mut().set_status(QString::from(&format!(
                     "{subject} appliquée : {described}."
                 )));
             }
-            Err(err) => self.as_mut().set_status_text(QString::from(&err)),
+            Err(err) => self.as_mut().set_status(QString::from(&err)),
         }
         self.as_mut().persist();
     }
@@ -910,7 +926,7 @@ impl qobject::MidiController {
         let cleaned = clean_path(&path.to_string());
         if cleaned.is_empty() { return; }
         if crate::storage::validate_soundfont(&cleaned).is_err() {
-            self.as_mut().set_status_text(QString::from(&format!("SoundFont invalide : {cleaned}")));
+            self.as_mut().set_status(QString::from(&format!("SoundFont invalide : {cleaned}")));
             return;
         }
         {
@@ -928,7 +944,7 @@ impl qobject::MidiController {
         let _ = self.as_mut().rust_mut().rebuild_engine();
         self.as_mut().persist();
         self.as_mut().refresh_devices();
-        self.as_mut().set_status_text(QString::from(&format!("SoundFont ajouté : {cleaned}")));
+        self.as_mut().set_status(QString::from(&format!("SoundFont ajouté : {cleaned}")));
     }
 
     pub fn remove_soundfont(mut self: Pin<&mut Self>, index: i32) {
@@ -1102,8 +1118,8 @@ impl qobject::MidiController {
         if !id.is_empty() {
             let enabled = self.rust().settings.local_control;
             match crate::audio::send_local_control(&id, enabled) {
-                Ok(msg) => self.as_mut().set_status_text(QString::from(&msg)),
-                Err(err) => self.as_mut().set_status_text(QString::from(&err)),
+                Ok(msg) => self.as_mut().set_status(QString::from(&msg)),
+                Err(err) => self.as_mut().set_status(QString::from(&err)),
             }
         }
     }
@@ -1136,7 +1152,7 @@ impl qobject::MidiController {
         if port.is_empty() {
             // Rien à envoyer : le choix est mémorisé et partira au branchement
             // (apply_midi_input renvoie alors l'état enregistré).
-            self.as_mut().set_status_text(QString::from(&format!(
+            self.as_mut().set_status(QString::from(&format!(
                 "Local control {} enregistré, mais aucun clavier sélectionné : {}",
                 if enabled { "On" } else { "Off" },
                 crate::audio::describe_yamaha_port()
@@ -1145,14 +1161,14 @@ impl qobject::MidiController {
             match crate::audio::send_local_control(&port, enabled) {
                 Ok(message) => {
                     eprintln!("{message}");
-                    self.as_mut().set_status_text(QString::from(&message));
+                    self.as_mut().set_status(QString::from(&message));
                 }
                 Err(err) => {
                     // Le clavier n'a pas reçu le message : afficher le nouvel
                     // état serait mentir. Le commutateur revient à ce que le
                     // clavier a réellement comme réglage.
                     kept = previous;
-                    self.as_mut().set_status_text(QString::from(&format!(
+                    self.as_mut().set_status(QString::from(&format!(
                         "{err} — le commutateur reste sur Local {}",
                         if previous { "On" } else { "Off" }
                     )));
@@ -1230,7 +1246,7 @@ impl qobject::MidiController {
         // suite : un préréglage est une action ponctuelle, pas un glissement.
         self.as_mut().apply_fx_options();
         self.as_mut().persist();
-        self.as_mut().set_status_text(QString::from(&format!(
+        self.as_mut().set_status(QString::from(&format!(
             "Préréglage « {name} » appliqué."
         )));
     }
@@ -1240,7 +1256,7 @@ impl qobject::MidiController {
             settings: self.rust().settings.clone(),
         };
         if let Err(err) = crate::storage::save(&config) {
-            self.as_mut().set_status_text(QString::from(&err));
+            self.as_mut().set_status(QString::from(&err));
         }
     }
 }

@@ -73,16 +73,26 @@ ApplicationWindow {
     // secondes pour rendre la place aux cartes. Un message d'alerte, lui,
     // reste affiché tant qu'il décrit un problème.
     readonly property int statusLifetime: 6
-    property string statusMessage: controller.status_text
+    readonly property string statusMessage: controller.status_text
     property bool statusVisible: statusMessage !== ""
 
     // start()/stop() à la main : restart() démarre le compte à rebours même
     // quand un avertissement doit rester affiché, ce qui effaçait l'alerte.
-    onStatusMessageChanged: {
+    // `status_seq` change à chaque message, y compris quand le texte est
+    // identique au précédent : la barre réapparaît et le délai repart, alors
+    // que `status_text`, lui, n'émet aucune notification dans ce cas.
+    function showStatus() {
         root.statusVisible = root.statusMessage !== ""
         statusTimer.stop()
         if (root.statusVisible && !root.statusWarns)
             statusTimer.start()
+    }
+
+    // `status_seq` appartient au contrôleur : on l'écoute via Connections.
+    Connections {
+        target: controller
+        function onStatus_seqChanged() { root.showStatus() }
+        function onStatus_textChanged() { root.showStatus() }
     }
 
     Timer {
@@ -256,11 +266,8 @@ ApplicationWindow {
         }
     }
 
-    // Clavier de 88 touches (A0–C8) dessiné à la verticale : les blanches sont
-    // des bandes horizontales empilées, la plus grave en bas, et les noires des
-    // bandes deux fois plus courtes qui débordent à gauche. En portrait, chaque
-    // touche gagne ainsi toute la largeur au lieu des quelques pixels qu'un
-    // clavier horizontal ne lui laisse dans 420 px.
+    // Clavier de 88 touches (A0–C8) : chaque note reçue allume sa touche, ce
+    // qui montre d'un coup d'œil la note et sa hauteur sur toute l'étendue.
     // Les touches répondent au pointeur : cliquer joue la note, glisser d'une
     // touche à l'autre enchaîne les notes comme sur un vrai clavier.
     component PianoKeyboard: Item {
@@ -274,10 +281,9 @@ ApplicationWindow {
         signal notePressed(int note)
         signal noteReleased(int note)
 
-        implicitHeight: 360
-        readonly property real whiteHeight: height / 52
-        readonly property real blackHeight: Math.max(3, whiteHeight * 0.62)
-        readonly property real blackWidth: width * 0.62
+        implicitHeight: 92
+        readonly property real whiteWidth: width / 52
+        readonly property real blackWidth: Math.max(3, whiteWidth * 0.62)
         readonly property var allKeys: {
             var keys = []
             var white = 0
@@ -298,33 +304,27 @@ ApplicationWindow {
             return notes.indexOf(note) >= 0
         }
 
-        // Ordonnée d'une touche blanche : la plus grave touche le bas, comme
-        // sur une portée, et C8 finit en haut.
-        function whiteY(whiteBefore) {
-            return height - (whiteBefore + 1) * whiteHeight
-        }
-
-        // Touche sous le pointeur : la bande de gauche est réservée aux noires,
-        // qui ne couvrent que leur hauteur réelle.
+        // Touche sous le pointeur : les noires passent devant les blanches,
+        // mais seulement sur leur hauteur réelle en haut du clavier.
         function noteAt(px, py) {
-            var y = Math.max(0, Math.min(py, height - 0.01))
-            if (px <= blackWidth) {
+            var x = Math.max(0, Math.min(px, width - 0.01))
+            if (py <= height * 0.62) {
                 for (var i = 0; i < blackKeys.length; ++i) {
-                    var top = height - blackKeys[i].whiteBefore * whiteHeight - blackHeight / 2
-                    if (y >= top && y <= top + blackHeight)
+                    var left = blackKeys[i].whiteBefore * whiteWidth - blackWidth / 2
+                    if (x >= left && x <= left + blackWidth)
                         return blackKeys[i].note
                 }
             }
-            var index = Math.floor((height - y) / whiteHeight)
+            var index = Math.floor(x / whiteWidth)
             return index >= 0 && index < whiteKeys.length ? whiteKeys[index].note : -1
         }
 
         Repeater {
             model: piano.whiteKeys
             delegate: Rectangle {
-                y: piano.whiteY(modelData.whiteBefore)
-                width: piano.width
-                height: piano.whiteHeight - 1
+                x: modelData.whiteBefore * piano.whiteWidth
+                width: piano.whiteWidth - 1
+                height: piano.height
                 color: piano.isDown(modelData.note) ? root.accent : "#d7e0ec"
             }
         }
@@ -332,9 +332,9 @@ ApplicationWindow {
         Repeater {
             model: piano.blackKeys
             delegate: Rectangle {
-                y: piano.height - modelData.whiteBefore * piano.whiteHeight - piano.blackHeight / 2
+                x: modelData.whiteBefore * piano.whiteWidth - piano.blackWidth / 2
                 width: piano.blackWidth
-                height: piano.blackHeight
+                height: piano.height * 0.62
                 radius: 2
                 color: piano.isDown(modelData.note) ? root.accent : "#0a0d13"
                 border.width: 1
@@ -655,7 +655,7 @@ ApplicationWindow {
 
                             Text {
                                 Layout.fillWidth: true
-                                text: "Touches tenues, et jouables à la souris. A0 en bas, C8 en haut."
+                                text: "Touches tenues, et jouables à la souris."
                                 color: root.muted
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap

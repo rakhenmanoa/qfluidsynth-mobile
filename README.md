@@ -44,10 +44,10 @@ sortie audio choisie.
   notes on/off avec vélocité, changements de programme et all-notes-off
   transmis à FluidSynth.
 - **Clavier visuel** : en haut de la page *Clavier MIDI*, les 88 touches
-  (A0–C8) sont dessinées à la verticale, la plus grave en bas, et s'allument en temps réel
-  avec le nom des notes tenues sous le clavier. Il est aussi jouable à la
-  souris (clic et glissando), sans clavier MIDI branché. All-notes-off et
-  débranchement éteignent les touches.
+  (A0–C8) s'allument en temps réel avec le nom des notes tenues sous le
+  clavier. Il est aussi jouable à la souris (clic et glissando), sans
+  clavier MIDI branché. All-notes-off et débranchement éteignent les
+  touches.
 - **Local control on/off** (activé par défaut, désactivable dans l'application) : envoi du CC 122 (`B0 7A 00` = Off, `B0 7A 7F` = On) au clavier via un abonnement ALSA sequencer au port writable du clavier, avec repli RawMIDI `hw:N,0,0` puis `amidi -p hw:N,0,0 -S "B0 7A xx"`. Désactivé, le son direct du clavier est coupé et seul l'ordinateur sonne ; activé, le clavier garde son son interne. Le statut confirme la cible réellement touchée (ex. `Local Off envoyé à Yamaha (hw:1,0,0) …`). Le message s'efface après quelques secondes, sauf s'il signale une panne.
 - **Onglet FluidSynth (façon qsynth)** : réglages temps réel du synthétiseur — réverbération (`synth.reverb.*` : activation, taille de la pièce, amortissement, niveau, largeur stéréo) et chorus (`synth.chorus.*` : activation, nombre de voix, niveau, vitesse, profondeur, type sinusoïde/triangle),   plus la polyphonie. Les effets sont coupés par défaut (comme `-R 0 -C 0`) ; chaque modification est appliquée immédiatement au moteur en cours de lecture et sauvegardée dans la configuration.
 - **Préréglages d'effets** : trois jeux complets applicables d'un clic — **Sec** (aucun effet), **Hall** (grande réverbération) et **Chorus large** (chorus à 5 voix) — qui laissent la polyphonie intacte. Vos propres jeux d'effets peuvent être **enregistrés sous un nom** (mis à jour si le nom existe déjà) puis appliqués ou supprimés.
