@@ -467,6 +467,20 @@ ApplicationWindow {
                                     onToggled: controller.apply_local_control(checked)
                                 }
                             }
+
+                            ActionButton {
+                                Layout.fillWidth: true
+                                text: "Rétablir le clavier (Local On)"
+                                onClicked: controller.restore_keyboard()
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Si le clavier devient muet après un changement de Local control, cette action réabonne l'entrée MIDI, renvoie Local On au clavier et réinitialise ses contrôleurs, sans redémarrer l'application."
+                                color: root.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
                         }
                     }
 

@@ -119,6 +119,9 @@ pub mod qobject {
         #[qinvokable]
         fn poll_device_changes(self: Pin<&mut MidiController>);
 
+        #[qinvokable]
+        fn restore_keyboard(self: Pin<&mut MidiController>);
+
     }
 
     impl cxx_qt::Threading for MidiController {}
@@ -249,6 +252,10 @@ pub struct MidiControllerRust {
     /// aussi nos propres clients transitoires, on ne rafraîchit donc que si
     /// la liste a réellement changé (sinon boucle sans fin).
     last_midi_inputs: Vec<(String, String)>,
+    /// Surveillance du flux : nombre de trames vu au dernier contrôle et
+    /// nombre de contrôles consécutifs sans progrès.
+    last_frames: u64,
+    stalled_polls: u32,
 }
 
 impl Default for MidiControllerRust {
@@ -304,6 +311,8 @@ impl Default for MidiControllerRust {
             started: Arc::new(AtomicBool::new(false)),
             devices_changed: Arc::new(AtomicBool::new(false)),
             last_midi_inputs: Vec::new(),
+            last_frames: 0,
+            stalled_polls: 0,
         }
     }
 }
@@ -616,6 +625,80 @@ impl qobject::MidiController {
         self.as_mut().set_underruns(underruns.min(i32::MAX as u64) as i32);
         self.as_mut().set_active_voices(active);
         self.as_mut().set_peak_voices(peak);
+        self.as_mut().check_stream_health();
+    }
+
+    /// Un flux qui ne rend plus aucune trame est mort (périphérique perdu,
+    /// erreur du pilote) : on le relance au lieu d'exiger un redémarrage de
+    /// l'application. Trois contrôles consécutifs (~2,4 s) pour éviter de
+    /// relancer sur un simple hoquet.
+    fn check_stream_health(mut self: Pin<&mut Self>) {
+        let frames = match self.rust().audio.as_ref() {
+            Some(audio) => audio.stats.frames.load(Ordering::Relaxed),
+            None => {
+                self.as_mut().rust_mut().stalled_polls = 0;
+                return;
+            }
+        };
+        if frames == self.rust().last_frames {
+            self.as_mut().rust_mut().stalled_polls += 1;
+        } else {
+            self.as_mut().rust_mut().stalled_polls = 0;
+        }
+        self.as_mut().rust_mut().last_frames = frames;
+        if self.rust().stalled_polls < 3 {
+            return;
+        }
+        self.as_mut().rust_mut().stalled_polls = 0;
+        eprintln!("sortie audio immobile : relance du flux audio");
+        match self.as_mut().rust_mut().rebuild_engine() {
+            Ok(()) => {
+                self.as_mut().rust_mut().last_frames = 0;
+                let described = self
+                    .rust()
+                    .audio
+                    .as_ref()
+                    .map(|audio| audio.describe())
+                    .unwrap_or_default();
+                self.as_mut().set_status_text(QString::from(&format!(
+                    "Sortie audio relancée automatiquement : {described}."
+                )));
+            }
+            Err(err) => self
+                .as_mut()
+                .set_status_text(QString::from(&format!("Sortie audio perdue : {err}"))),
+        }
+    }
+
+    /// Rétablit le son quand le clavier s'est mis en sourdine après un
+    /// changement de Local Control : réabonne l'entrée, renvoie Local On et
+    /// réinitialise les contrôleurs et les notes du clavier.
+    pub fn restore_keyboard(mut self: Pin<&mut Self>) {
+        let id = self.rust().settings.midi_input.clone();
+        if id.is_empty() {
+            self.as_mut().set_status_text(QString::from(
+                "Aucun clavier sélectionné : choisissez-le dans Entrée MIDI.",
+            ));
+            return;
+        }
+        // Local On enregistré d'abord : apply_midi_input renvoie ce CC122.
+        self.as_mut().rust_mut().settings.local_control = true;
+        self.as_mut().set_local_control(true);
+        self.as_mut().apply_midi_input(&QString::from(&id));
+
+        // CC121 (réinitialisation des contrôleurs) et CC123 (toutes notes
+        // coupées) : un clavier resté sur un état bizarre revient à la vie.
+        for (param, value) in [(121u8, 0u8), (123u8, 0u8)] {
+            if let Err(err) = crate::audio::send_control_change(&id, param, value) {
+                self.as_mut()
+                    .set_status_text(QString::from(&format!("Clavier rétabli partiellement : {err}")));
+                return;
+            }
+        }
+        self.as_mut().persist();
+        let message = "Clavier rétabli : Local On, contrôleurs réinitialisés, notes coupées.";
+        eprintln!("{message}");
+        self.as_mut().set_status_text(QString::from(message));
     }
 
     pub fn apply_buffer_frames(mut self: Pin<&mut Self>, frames: i32) {

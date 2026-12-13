@@ -33,6 +33,8 @@ RÉGLAGES (enregistrés immédiatement)
       --output NOM          sortie audio (vide = sortie par défaut)
       --soundfont CHEMIN    ajoute et active un SoundFont .sf2
       --local-control on|off  envoie le CC122 au clavier sélectionné
+      --restore-keyboard    renvoie Local On et réinitialise les contrôleurs du
+                            clavier (clavier redevenu muet)
       --fx-preset NOM       préréglage d'effets (Sec, Hall, Chorus large)
 
 ESSAI
@@ -45,6 +47,7 @@ EXEMPLES
   qfluidsynth-mobile --midi-input Yamaha --local-control off
   qfluidsynth-mobile --buffer 256 --sample-rate 44100
   qfluidsynth-mobile --program 40 --test-tone 2
+  qfluidsynth-mobile --restore-keyboard    clavier redevenu muet
 ";
 
 /// `Some(code)` : la commande a été traitée, le programme doit se terminer.
@@ -206,6 +209,22 @@ pub fn run() -> Option<i32> {
                     audio::send_local_control(&port, enabled).map(|message| println!("{message}"))
                 }
             }),
+            "--restore-keyboard" => {
+                let port = config.settings.midi_input.clone();
+                if port.is_empty() {
+                    Err("aucun clavier sélectionné : --midi-input d'abord (voir --list)".to_string())
+                } else {
+                    config.settings.local_control = true;
+                    changed = true;
+                    audio::send_local_control(&port, true).and_then(|message| {
+                        println!("{message}");
+                        for (param, value) in [(121u8, 0u8), (123u8, 0u8)] {
+                            println!("{}", audio::send_control_change(&port, param, value)?);
+                        }
+                        Ok(())
+                    })
+                }
+            }
             "--fx-preset" => value(&args, &mut index).and_then(|value| {
                 let preset: &FxPreset = FX_PRESETS
                     .iter()

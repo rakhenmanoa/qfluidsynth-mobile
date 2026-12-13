@@ -13,10 +13,17 @@ qfluidsynth-mobile -l                  # claviers, sorties et SoundFonts détect
 qfluidsynth-mobile --midi-input Yamaha --local-control off
 qfluidsynth-mobile --buffer 256 --sample-rate 44100 --gain 0.8
 qfluidsynth-mobile --program 40 --test-tone 2
+qfluidsynth-mobile --restore-keyboard   # clavier redevenu muet après Local control
 ```
 
 `--test-tone` joue l'instrument courant puis quitte, et renvoie un code non nul
 si le flux audio a signalé des erreurs.
+
+`--restore-keyboard` renvoie Local On au clavier puis réinitialise ses
+contrôleurs (CC121, CC123) : un clavier resté en sourdine après un changement de
+Local control rejoue sans qu'on redémarre quoi que ce soit. Dans l'interface, le
+bouton « Rétablir le clavier » fait la même chose et réabonne en plus l'entrée
+MIDI.
  — Contrôleur de clavier MIDI sous Linux
 
 Application **Rust** + **Qt 6 QML** (`cxx-qt`) + **CPAL** qui fait de

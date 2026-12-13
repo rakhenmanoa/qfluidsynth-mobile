@@ -57,6 +57,8 @@ pub struct StreamStats {
     pub underruns: Arc<AtomicU64>,
     pub active_voices: Arc<AtomicU32>,
     pub peak_voices: Arc<AtomicU32>,
+    /// Trames rendues : si ce compteur n'avance plus, le flux est mort.
+    pub frames: Arc<AtomicU64>,
 }
 
 /// Configuration de la sortie audio choisie par l'utilisateur.
@@ -645,7 +647,7 @@ pub fn seq_port_for_raw(hw: &str) -> Option<String> {
     fallback
 }
 
-fn send_cc122_via_seq(client: i32, port: i32, value: u8) -> Result<(), String> {
+fn send_cc_via_seq(client: i32, port: i32, param: u8, value: u8) -> Result<(), String> {
     let seq = alsa::seq::Seq::open(None, None, true).map_err(|e| format!("Impossible d'ouvrir le séquenceur ALSA : {e}"))?;
     let _ = seq.set_client_name(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile\0").unwrap());
     let our_port = seq.create_simple_port(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile out\0").unwrap(), alsa::seq::PortCap::READ | alsa::seq::PortCap::SUBS_READ, alsa::seq::PortType::MIDI_GENERIC).map_err(|e| format!("Impossible de créer le port de sortie : {e}"))?;
@@ -654,7 +656,7 @@ fn send_cc122_via_seq(client: i32, port: i32, value: u8) -> Result<(), String> {
     ps.set_sender(alsa::seq::Addr { client: our_client, port: our_port });
     ps.set_dest(alsa::seq::Addr { client, port });
     seq.subscribe_port(&ps).map_err(|e| format!("Abonnement vers {client}:{port} refusé : {e}"))?;
-    let mut ev = alsa::seq::Event::new(alsa::seq::EventType::Controller, &alsa::seq::EvCtrl { channel: 0, param: 122, value: value as i32 });
+    let mut ev = alsa::seq::Event::new(alsa::seq::EventType::Controller, &alsa::seq::EvCtrl { channel: 0, param: param as u32, value: value as i32 });
     ev.set_source(our_port);
     ev.set_dest(alsa::seq::Addr { client, port });
     ev.set_direct();
@@ -886,6 +888,9 @@ impl Player {
 
     fn render(&mut self, frames: usize, left: &mut [i16], right: &mut [i16]) {
         // Publie le nombre de voix actives sans jamais bloquer le callback.
+        self.stats
+            .frames
+            .fetch_add(frames as u64, Ordering::Relaxed);
         self.callbacks = self.callbacks.wrapping_add(1);
         if self.callbacks % 16 == 0 {
             let voices = unsafe { fluid_synth_get_active_voice_count(self.fluid.synth) }.max(0) as u32;
@@ -1205,6 +1210,146 @@ mod fx_tests {
             .map(|path| path.to_string())
     }
 
+    /// Le CC122 doit réellement arriver au port visé, avec le bon numéro de
+    /// contrôleur et la bonne valeur : un message malformé peut mettre un
+    /// clavier dans un état muet.
+    #[test]
+    fn cc122_reaches_the_destination_port() {
+        use alsa::seq::{EvCtrl, PortCap, PortType, Seq};
+        use std::ffi::CStr;
+
+        let target = Seq::open(None, None, true).expect("séquenceur ALSA");
+        let _ = target.set_client_name(CStr::from_bytes_with_nul(b"qfs-cc-target\0").unwrap());
+        let port = target
+            .create_simple_port(
+                CStr::from_bytes_with_nul(b"in\0").unwrap(),
+                PortCap::WRITE | PortCap::SUBS_WRITE,
+                PortType::MIDI_GENERIC,
+            )
+            .expect("port de destination");
+        let client = target.client_id().expect("client de destination");
+
+        let result = send_local_control(&format!("{client}:{port}"), true);
+        eprintln!("envoi : {result:?}");
+        assert!(result.is_ok(), "l'envoi doit réussir : {result:?}");
+
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        // Un seul objet d'entrée ALSA à la fois : on le garde ouvert et on
+        // vide la file entre chaque envoi.
+        let mut input = target.input();
+        let mut controllers: Vec<(u32, i32)> = Vec::new();
+        let drain = |input: &mut alsa::seq::Input, controllers: &mut Vec<(u32, i32)>| {
+            while input.event_input_pending(true).unwrap_or(0) > 0 {
+                if let Ok(event) = input.event_input() {
+                    if let Some(control) = event.get_data::<EvCtrl>() {
+                        controllers.push((control.param, control.value));
+                    }
+                }
+            }
+        };
+        drain(&mut input, &mut controllers);
+
+        // La séquence de rétablissement doit aussi être valide : CC121 puis
+        // CC123, pour sortir un clavier d'un état bloqué.
+        send_control_change(&format!("{client}:{port}"), 121, 0).expect("CC121");
+        send_control_change(&format!("{client}:{port}"), 123, 0).expect("CC123");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        drain(&mut input, &mut controllers);
+        eprintln!("contrôleurs reçus : {controllers:?}");
+        assert!(
+            controllers.iter().any(|(param, value)| *param == 122 && *value == 0x7F),
+            "le clavier doit recevoir CC122 = 127 (Local On), reçu : {controllers:?}"
+        );
+        assert!(
+            controllers.contains(&(121, 0)) && controllers.contains(&(123, 0)),
+            "réinitialisation attendue (CC121 et CC123), reçu : {controllers:?}"
+        );
+    }
+
+    /// Envoyer le CC122 ne doit pas couper la route d'entrée : si
+    /// l'abonnement établi pour les notes meurt au passage, le clavier
+    /// devient muet sans raison.
+    #[test]
+    fn sending_cc122_keeps_our_input_route() {
+        use alsa::seq::{Addr, EvNote, Event, EventType, PortCap, PortSubscribe, PortType, Seq};
+        use std::ffi::CStr;
+
+        let keyboard = Seq::open(None, None, true).expect("séquenceur ALSA");
+        let _ = keyboard.set_client_name(CStr::from_bytes_with_nul(b"qfs-fake-keyboard\0").unwrap());
+        let k_port = keyboard
+            .create_simple_port(
+                CStr::from_bytes_with_nul(b"out\0").unwrap(),
+                PortCap::READ | PortCap::SUBS_READ | PortCap::WRITE | PortCap::SUBS_WRITE,
+                PortType::MIDI_GENERIC,
+            )
+            .expect("port du clavier virtuel");
+        let k_client = keyboard.client_id().expect("client du clavier virtuel");
+
+        // Notre port d'entrée, tel que le crée le thread MIDI.
+        let ours = Seq::open(None, None, true).expect("séquenceur ALSA");
+        let _ = ours.set_client_name(CStr::from_bytes_with_nul(b"qfs-fake-app\0").unwrap());
+        let in_port = ours
+            .create_simple_port(
+                CStr::from_bytes_with_nul(b"in\0").unwrap(),
+                PortCap::WRITE | PortCap::SUBS_WRITE,
+                PortType::MIDI_GENERIC,
+            )
+            .expect("port d'entrée");
+        let our_client = ours.client_id().expect("client de l'application");
+        let subscribe = PortSubscribe::empty().expect("abonnement");
+        subscribe.set_sender(Addr {
+            client: k_client,
+            port: k_port,
+        });
+        subscribe.set_dest(Addr {
+            client: our_client,
+            port: in_port,
+        });
+        ours.subscribe_port(&subscribe).expect("abonnement clavier -> app");
+
+        let play_note = |key: u8| {
+            let mut event = Event::new(
+                EventType::Noteon,
+                &EvNote {
+                    channel: 0,
+                    note: key,
+                    velocity: 100,
+                    ..EvNote::default()
+                },
+            );
+            event.set_source(k_port);
+            event.set_dest(Addr {
+                client: our_client,
+                port: in_port,
+            });
+            event.set_direct();
+            keyboard.event_output_direct(&mut event).expect("envoi de la note");
+            keyboard.drain_output().expect("vidange");
+        };
+
+        // Une note doit arriver avant l'envoi du CC122…
+        play_note(60);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let mut input = ours.input();
+        let before = { input.event_input_pending(true).unwrap_or(0) > 0 && input.event_input().is_ok() };
+        drop(input);
+        assert!(before, "la note doit atteindre l'application");
+
+        let started = std::time::Instant::now();
+        let sent = send_local_control(&format!("{k_client}:{k_port}"), true);
+        let elapsed = started.elapsed();
+        eprintln!("CC122 : {sent:?} en {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(2), "l'envoi ne doit pas bloquer");
+
+        // …et encore après.
+        play_note(62);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let mut input = ours.input();
+        let after = { input.event_input_pending(true).unwrap_or(0) > 0 && input.event_input().is_ok() };
+        drop(input);
+        assert!(after, "la route clavier -> application doit survivre au CC122");
+    }
+
     /// Brancher un clavier doit être vu sans bouton : on crée un port MIDI
     /// comme le ferait un périphérique et on attend l'annonce ALSA.
     #[test]
@@ -1361,6 +1506,11 @@ mod fx_tests {
             "une note tenue doit compter au moins une voix active"
         );
         assert!(stats.peak_voices.load(Ordering::Relaxed) >= 1);
+        assert_eq!(
+            stats.frames.load(Ordering::Relaxed),
+            20 * 128,
+            "le compteur de trames doit refléter le rendu (chien de garde du flux)"
+        );
         assert_eq!(stats.underruns.load(Ordering::Relaxed), 0, "aucun underrun sans erreur du pilote");
     }
 
@@ -1519,23 +1669,28 @@ mod fx_tests {
 
 pub fn send_local_control(port_id: &str, enabled: bool) -> Result<String, String> {
     let value: u8 = if enabled { 0x7F } else { 0x00 };
-    let bytes = [0xB0u8, 0x7A, value];
+    send_control_change(port_id, 122, value)
+}
+
+/// Envoie un changement de contrôleur (canal 0) au périphérique visé.
+pub fn send_control_change(port_id: &str, param: u8, value: u8) -> Result<String, String> {
+    let bytes = [0xB0u8, param & 0x7F, value & 0x7F];
     let target = resolve_local_control_target(port_id)?;
     match target {
         LocalControlTarget::Seq { client, port, label } => {
-            match send_cc122_via_seq(client, port, value) {
-                Ok(()) => Ok(format!("Local {} envoyé à {label} (CC122 B0 7A {:02X}) via abonnement ALSA", if enabled { "On" } else { "Off" }, value)),
+            match send_cc_via_seq(client, port, param, value) {
+                Ok(()) => Ok(format!("CC{param} = {value} envoyé à {label} (B0 {:02X} {:02X}) via abonnement ALSA", param, value)),
                 Err(seq_err) => match raw_fallback_for_seq_client(client, &bytes) {
-                    Ok(target_label) => Ok(format!("Local {} envoyé à {target_label} (CC122 B0 7A {:02X}) via RawMIDI ({seq_err})", if enabled { "On" } else { "Off" }, value)),
-                    Err(raw_err) => Err(format!("CC122 non envoyé à {label} : {seq_err} ; repli RawMIDI : {raw_err}")),
+                    Ok(target_label) => Ok(format!("CC{param} = {value} envoyé à {target_label} (B0 {:02X} {:02X}) via RawMIDI ({seq_err})", param, value)),
+                    Err(raw_err) => Err(format!("CC{param} non envoyé à {label} : {seq_err} ; repli RawMIDI : {raw_err}")),
                 },
             }
         }
         LocalControlTarget::Raw { hw, label } => match send_via_rawmidi(&hw, &bytes) {
-            Ok(()) => Ok(format!("Local {} envoyé à {label} (CC122 B0 7A {:02X}) via RawMIDI", if enabled { "On" } else { "Off" }, value)),
+            Ok(()) => Ok(format!("CC{param} = {value} envoyé à {label} (B0 {:02X} {:02X}) via RawMIDI", param, value)),
             Err(raw_err) => match send_via_amidi(&hw, &bytes) {
-                Ok(()) => Ok(format!("Local {} envoyé à {label} (CC122 B0 7A {:02X}) via amidi ({raw_err})", if enabled { "On" } else { "Off" }, value)),
-                Err(amidi_err) => Err(format!("CC122 non envoyé à {label} : {raw_err} ; amidi : {amidi_err}")),
+                Ok(()) => Ok(format!("CC{param} = {value} envoyé à {label} (B0 {:02X} {:02X}) via amidi ({raw_err})", param, value)),
+                Err(amidi_err) => Err(format!("CC{param} non envoyé à {label} : {raw_err} ; amidi : {amidi_err}")),
             },
         },
     }
