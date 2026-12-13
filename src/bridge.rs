@@ -979,17 +979,37 @@ impl qobject::MidiController {
     }
 
     pub fn apply_local_control(mut self: Pin<&mut Self>, enabled: bool) {
-        self.as_mut().rust_mut().settings.local_control = enabled;
-        self.as_mut().set_local_control(enabled);
+        let previous = self.rust().settings.local_control;
         let port = self.rust().settings.midi_input.clone();
-        if !port.is_empty() {
-            match crate::audio::send_local_control(&port, enabled) {
-                Ok(msg) => self.as_mut().set_status_text(QString::from(&msg)),
-                Err(err) => self.as_mut().set_status_text(QString::from(&err)),
-            }
+        let mut kept = enabled;
+        if port.is_empty() {
+            // Rien à envoyer : le choix est mémorisé et partira au branchement
+            // (apply_midi_input renvoie alors l'état enregistré).
+            self.as_mut().set_status_text(QString::from(&format!(
+                "Local control {} enregistré, mais aucun clavier sélectionné : {}",
+                if enabled { "On" } else { "Off" },
+                crate::audio::describe_yamaha_port()
+            )));
         } else {
-            self.as_mut().set_status_text(QString::from(&format!("Local control {} enregistré, mais aucun clavier sélectionné : {}", if enabled { "On" } else { "Off" }, crate::audio::describe_yamaha_port())));
+            match crate::audio::send_local_control(&port, enabled) {
+                Ok(message) => {
+                    eprintln!("{message}");
+                    self.as_mut().set_status_text(QString::from(&message));
+                }
+                Err(err) => {
+                    // Le clavier n'a pas reçu le message : afficher le nouvel
+                    // état serait mentir. Le commutateur revient à ce que le
+                    // clavier a réellement comme réglage.
+                    kept = previous;
+                    self.as_mut().set_status_text(QString::from(&format!(
+                        "{err} — le commutateur reste sur Local {}",
+                        if previous { "On" } else { "Off" }
+                    )));
+                }
+            }
         }
+        self.as_mut().rust_mut().settings.local_control = kept;
+        self.as_mut().set_local_control(kept);
         self.as_mut().persist();
     }
 

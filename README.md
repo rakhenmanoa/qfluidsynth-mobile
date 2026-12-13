@@ -14,10 +14,16 @@ qfluidsynth-mobile --midi-input Yamaha --local-control off
 qfluidsynth-mobile --buffer 256 --sample-rate 44100 --gain 0.8
 qfluidsynth-mobile --program 40 --test-tone 2
 qfluidsynth-mobile --restore-keyboard   # clavier redevenu muet après Local control
+qfluidsynth-mobile --doctor             # quelle étape ne répond pas ?
 ```
 
 `--test-tone` joue l'instrument courant puis quitte, et renvoie un code non nul
 si le flux audio a signalé des erreurs.
+
+`--doctor` passe la chaîne en revue — configuration, SoundFont, sortie audio,
+clavier branché et joignable, envoi du CC122 — puis sort en code 1 en listant
+les points à corriger. Il renvoie l'état courant du Local control, donc il ne
+change rien au clavier.
 
 `--restore-keyboard` renvoie Local On au clavier puis réinitialise ses
 contrôleurs (CC121, CC123) : un clavier resté en sourdine après un changement de

@@ -464,7 +464,12 @@ ApplicationWindow {
 
                                 Switch {
                                     checked: controller.local_control
-                                    onToggled: controller.apply_local_control(checked)
+                                    onToggled: {
+                                        controller.apply_local_control(checked)
+                                        // Si l'envoi échoue, l'état retenu n'est pas
+                                        // celui demandé : on recale l'affichage.
+                                        checked = controller.local_control
+                                    }
                                 }
                             }
 

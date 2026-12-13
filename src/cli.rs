@@ -40,6 +40,11 @@ RÉGLAGES (enregistrés immédiatement)
 ESSAI
       --test-tone [SECONDES]  joue l'instrument courant puis quitte (défaut 3 s)
 
+DIAGNOSTIC
+      --doctor              vérifie configuration, SoundFont, sortie audio,
+                            clavier et envoi CC122 ; sort en erreur si un
+                            maillon ne répond pas
+
 EXEMPLES
   qfluidsynth-mobile                       lance l'interface
   qfluidsynth-mobile --status              montre la configuration actuelle
@@ -48,6 +53,7 @@ EXEMPLES
   qfluidsynth-mobile --buffer 256 --sample-rate 44100
   qfluidsynth-mobile --program 40 --test-tone 2
   qfluidsynth-mobile --restore-keyboard    clavier redevenu muet
+  qfluidsynth-mobile --doctor              où est la panne ?
 ";
 
 /// `Some(code)` : la commande a été traitée, le programme doit se terminer.
@@ -82,6 +88,7 @@ pub fn run() -> Option<i32> {
     let mut config = storage::load();
     let mut changed = false;
     let mut tone: Option<f32> = None;
+    let mut doctor = false;
     let mut index = 0;
 
     while index < args.len() {
@@ -254,6 +261,10 @@ pub fn run() -> Option<i32> {
                 tone = Some(seconds.unwrap_or(3.0));
                 Ok(())
             }
+            "--doctor" => {
+                doctor = true;
+                Ok(())
+            }
             other => Err(format!("option inconnue : {other} (voir --help)")),
         };
 
@@ -273,6 +284,10 @@ pub fn run() -> Option<i32> {
             return Some(1);
         }
         println!("Réglages enregistrés dans {}", storage::config_path().display());
+    }
+
+    if doctor {
+        return Some(doctor_report(&config.settings));
     }
 
     if let Some(seconds) = tone {
@@ -444,6 +459,139 @@ fn render_list(settings: &Settings) -> String {
     out.push('\n');
     out.push_str("(* = sélection courante)\n");
     out
+}
+
+/// Passe la chaîne en revue, maillon par maillon, et rend un code d'erreur
+/// si l'un d'eux ne répond pas : configuration, SoundFont, sortie audio,
+/// clavier branché et joignable, puis envoi du CC122.
+fn doctor_report(settings: &Settings) -> i32 {
+    use std::sync::atomic::Ordering;
+
+    let mut problems = 0u32;
+    println!(
+        "Diagnostic qfluidsynth-mobile {}",
+        env!("CARGO_PKG_VERSION")
+    );
+
+    let config_path = storage::config_path();
+    let config_state = if config_path.is_file() {
+        "présente"
+    } else {
+        "absente, valeurs par défaut"
+    };
+    println!("  configuration : {} ({config_state})", config_path.display());
+
+    let soundfont = settings
+        .soundfonts
+        .get(settings.active_soundfont)
+        .cloned()
+        .unwrap_or_default();
+    if soundfont.is_empty() {
+        problems += 1;
+        println!("  SoundFont     : ✗ aucun SoundFont sélectionné (--soundfont CHEMIN)");
+    } else if !std::path::Path::new(&soundfont).is_file() {
+        problems += 1;
+        println!("  SoundFont     : ✗ {soundfont} introuvable");
+    } else {
+        let size = std::fs::metadata(&soundfont)
+            .map(|metadata| metadata.len() / 1024 / 1024)
+            .unwrap_or(0);
+        println!("  SoundFont     : ✓ {soundfont} ({size} Mo)");
+    }
+
+    crate::prepare_pipewire_latency(settings);
+    match SynthAudio::new(
+        &settings.soundfonts,
+        settings.active_soundfont,
+        &settings.output_device,
+        settings.gain,
+        &settings.fx,
+        AudioConfig {
+            sample_rate: settings.sample_rate,
+            buffer_frames: settings.buffer_frames,
+        },
+        EngineOptions {
+            interp_method: settings.interp_method,
+            cpu_cores: settings.cpu_cores,
+        },
+        audio::CommandSender::default(),
+    ) {
+        Ok(audio) => {
+            let described = audio.describe();
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            let frames = audio.stats.frames.load(Ordering::Relaxed);
+            let errors = audio.stats.underruns.load(Ordering::Relaxed);
+            drop(audio);
+            if frames == 0 {
+                problems += 1;
+                println!("  sortie audio  : ✗ {described} — aucune trame rendue");
+            } else if errors > 0 {
+                problems += 1;
+                println!(
+                    "  sortie audio  : ✗ {described} — {errors} erreur(s) de flux (essayez --list puis --output NOM)"
+                );
+            } else {
+                println!("  sortie audio  : ✓ {described}, {frames} trames rendues");
+            }
+        }
+        Err(err) => {
+            problems += 1;
+            println!("  sortie audio  : ✗ {err}");
+        }
+    }
+
+    if settings.midi_input.is_empty() {
+        problems += 1;
+        println!("  clavier MIDI  : ✗ aucun sélectionné (--list, puis --midi-input NOM)");
+    } else {
+        let inputs = audio::list_midi_inputs();
+        let label = match inputs.iter().find(|(id, _)| id == &settings.midi_input) {
+            Some((_, label)) => label.clone(),
+            None => {
+                problems += 1;
+                String::new()
+            }
+        };
+        if label.is_empty() {
+            println!(
+                "  clavier MIDI  : ✗ {} ({}) débranché ou renommé",
+                if settings.midi_input_label.is_empty() {
+                    "clavier inconnu"
+                } else {
+                    settings.midi_input_label.as_str()
+                },
+                settings.midi_input
+            );
+        } else {
+            match audio::resolve_local_control_target(&settings.midi_input) {
+                Ok(_) => println!(
+                    "  clavier MIDI  : ✓ {label} ({}), port joignable",
+                    settings.midi_input
+                ),
+                Err(err) => {
+                    problems += 1;
+                    println!("  clavier MIDI  : ✗ {label} : {err}");
+                }
+            }
+            // L'envoi reprend l'état courant : il vérifie la chaîne sans
+            // modifier le clavier.
+            match audio::send_local_control(&settings.midi_input, settings.local_control) {
+                Ok(message) => println!("  local control : ✓ {message}"),
+                Err(err) => {
+                    problems += 1;
+                    println!("  local control : ✗ {err}");
+                }
+            }
+        }
+    }
+
+    if problems == 0 {
+        println!("\nRésultat : tout est prêt.");
+        0
+    } else {
+        println!("\nRésultat : {problems} point(s) à corriger.");
+        1
+    }
 }
 
 /// Joue l'instrument courant quelques secondes pour vérifier la sortie réelle.
