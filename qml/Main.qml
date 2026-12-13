@@ -235,12 +235,18 @@ ApplicationWindow {
 
     // Clavier de 88 touches (A0–C8) : chaque note reçue allume sa touche, ce
     // qui montre d'un coup d'œil la note et sa hauteur sur toute l'étendue.
+    // Les touches répondent au pointeur : cliquer joue la note, glisser d'une
+    // touche à l'autre enchaîne les notes comme sur un vrai clavier.
     component PianoKeyboard: Item {
         id: piano
 
         property var notes: []
         property int lowestNote: 21   // A0
         property int highestNote: 108 // C8
+        property bool playable: true
+
+        signal notePressed(int note)
+        signal noteReleased(int note)
 
         implicitHeight: 92
         readonly property real whiteWidth: width / 52
@@ -258,13 +264,30 @@ ApplicationWindow {
             }
             return keys
         }
+        readonly property var whiteKeys: allKeys.filter(function (key) { return !key.black })
+        readonly property var blackKeys: allKeys.filter(function (key) { return key.black })
 
         function isDown(note) {
             return notes.indexOf(note) >= 0
         }
 
+        // Touche sous le pointeur : les noires passent devant les blanches,
+        // mais seulement sur leur hauteur réelle en haut du clavier.
+        function noteAt(px, py) {
+            var x = Math.max(0, Math.min(px, width - 0.01))
+            if (py <= height * 0.62) {
+                for (var i = 0; i < blackKeys.length; ++i) {
+                    var left = blackKeys[i].whiteBefore * whiteWidth - blackWidth / 2
+                    if (x >= left && x <= left + blackWidth)
+                        return blackKeys[i].note
+                }
+            }
+            var index = Math.floor(x / whiteWidth)
+            return index >= 0 && index < whiteKeys.length ? whiteKeys[index].note : -1
+        }
+
         Repeater {
-            model: piano.allKeys.filter(function (key) { return !key.black })
+            model: piano.whiteKeys
             delegate: Rectangle {
                 x: modelData.whiteBefore * piano.whiteWidth
                 width: piano.whiteWidth - 1
@@ -274,7 +297,7 @@ ApplicationWindow {
         }
 
         Repeater {
-            model: piano.allKeys.filter(function (key) { return key.black })
+            model: piano.blackKeys
             delegate: Rectangle {
                 x: modelData.whiteBefore * piano.whiteWidth - piano.blackWidth / 2
                 width: piano.blackWidth
@@ -284,6 +307,47 @@ ApplicationWindow {
                 border.width: 1
                 border.color: piano.isDown(modelData.note) ? root.accent : root.border
             }
+        }
+
+        // Une seule zone de saisie pour tout le clavier : le glissando se fait
+        // en suivant le pointeur, et `preventStealing` évite que le Flickable
+        // confisque le geste pour faire défiler la page.
+        MouseArea {
+            id: pointer
+
+            anchors.fill: parent
+            enabled: piano.playable
+            acceptedButtons: Qt.LeftButton
+            preventStealing: true
+            cursorShape: piano.playable ? Qt.PointingHandCursor : Qt.ArrowCursor
+            property int held: -1
+
+            function strike(px, py) {
+                var note = piano.noteAt(px, py)
+                if (note === held)
+                    return
+                releaseHeld()
+                if (note >= 0) {
+                    held = note
+                    piano.notePressed(note)
+                }
+            }
+
+            function releaseHeld() {
+                if (held < 0)
+                    return
+                piano.noteReleased(held)
+                held = -1
+            }
+
+            onPressed: (mouse) => strike(mouse.x, mouse.y)
+            onPositionChanged: (mouse) => {
+                if (pressed)
+                    strike(mouse.x, mouse.y)
+            }
+            onReleased: releaseHeld()
+            onCanceled: releaseHeld()
+            Component.onDestruction: releaseHeld()
         }
     }
 
@@ -535,12 +599,16 @@ ApplicationWindow {
                                     anchors.fill: parent
                                     anchors.margins: 8
                                     notes: root.playedNotes
+                                    onNotePressed: function (note) { controller.play_note(note, 100) }
+                                    onNoteReleased: function (note) { controller.release_note(note) }
                                 }
                             }
 
                             Text {
                                 Layout.fillWidth: true
-                                text: root.playedLabel
+                                text: root.playedNotes.length === 0
+                                      ? "Aucune note tenue — jouez au clavier ou à la souris."
+                                      : root.playedLabel
                                 color: root.playedNotes.length === 0 ? root.muted : root.accent
                                 font.pixelSize: 12
                                 elide: Text.ElideRight

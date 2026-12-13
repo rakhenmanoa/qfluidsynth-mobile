@@ -1183,6 +1183,16 @@ impl SynthAudio {
     pub fn midi_program_change(&self, channel: u8, program: u8) {
         self.commands.push(AudioCommand::MidiProgramChange { channel, program });
     }
+    pub fn midi_note_on(&self, channel: u8, note: u8, velocity: u8) {
+        self.commands.push(AudioCommand::MidiNoteOn {
+            channel,
+            note,
+            velocity,
+        });
+    }
+    pub fn midi_note_off(&self, channel: u8, note: u8) {
+        self.commands.push(AudioCommand::MidiNoteOff { channel, note });
+    }
     pub fn set_active_soundfont(&self, index: usize) {
         self.commands.push(AudioCommand::SetActiveSoundfont(index));
     }

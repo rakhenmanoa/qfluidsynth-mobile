@@ -126,6 +126,12 @@ pub mod qobject {
         #[qinvokable]
         fn refresh_notes(self: Pin<&mut MidiController>);
 
+        #[qinvokable]
+        fn play_note(self: Pin<&mut MidiController>, note: i32, velocity: i32);
+
+        #[qinvokable]
+        fn release_note(self: Pin<&mut MidiController>, note: i32);
+
     }
 
     impl cxx_qt::Threading for MidiController {}
@@ -492,6 +498,35 @@ impl qobject::MidiController {
         }
         self.as_mut()
             .set_status_text(QString::from("Aperçu arrêté."));
+    }
+
+    /// Note enfoncée depuis le clavier visuel : elle emprunte le même chemin
+    /// que le clavier physique (canal 0 du moteur) et s'allume aussitôt,
+    /// même si la sortie audio doit d'abord être ouverte.
+    pub fn play_note(mut self: Pin<&mut Self>, note: i32, velocity: i32) {
+        let note = note.clamp(0, 127) as u8;
+        let velocity = velocity.clamp(1, 127) as u8;
+        if let Err(err) = self.as_mut().rust_mut().ensure_audio() {
+            self.as_mut().set_soundfont_ok(false);
+            self.as_mut().set_status_text(QString::from(&err));
+            return;
+        }
+        if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
+            audio.midi_note_on(0, note, velocity);
+        }
+        self.as_mut().rust().notes.press(note);
+        self.as_mut().refresh_notes();
+    }
+
+    /// Note relâchée depuis le clavier visuel : la touche s'éteint même si le
+    /// moteur audio a été reconstruit entre-temps.
+    pub fn release_note(mut self: Pin<&mut Self>, note: i32) {
+        let note = note.clamp(0, 127) as u8;
+        self.as_mut().rust().notes.release(note);
+        if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
+            audio.midi_note_off(0, note);
+        }
+        self.as_mut().refresh_notes();
     }
 
     pub fn apply_output_device(mut self: Pin<&mut Self>, name: &QString) {
