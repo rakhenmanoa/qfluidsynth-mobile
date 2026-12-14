@@ -284,8 +284,17 @@ fn custom_presets_json(presets: &[crate::storage::CustomPreset]) -> String {
     serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
 }
 
-fn instruments_json() -> String {
-    let values: Vec<serde_json::Value> = INSTRUMENTS
+fn instruments_json_for(path: &str) -> String {
+    let presets = crate::audio::list_soundfont_presets(path);
+    let source: Vec<(String, u8)> = if presets.is_empty() {
+        INSTRUMENTS
+            .iter()
+            .map(|(name, program)| (name.to_string(), *program))
+            .collect()
+    } else {
+        presets
+    };
+    let values: Vec<serde_json::Value> = source
         .iter()
         .map(|(name, program)| serde_json::json!({ "name": name, "program": program }))
         .collect();
@@ -400,7 +409,7 @@ impl Default for MidiControllerRust {
             status_seq: 0,
             soundfont_path: QString::from(&config.settings.soundfont),
             soundfont_ok,
-            instruments_json: QString::from(&instruments_json()),
+            instruments_json: QString::from(&instruments_json_for(&config.settings.soundfont)),
             program: config.settings.program as i32,
             output_device: QString::from(&config.settings.output_device),
             gain: config.settings.gain,
@@ -538,7 +547,8 @@ impl qobject::MidiController {
         }
         // La liste d'instruments est réémise pour que l'interface se mette
         // à jour maintenant que l'audio est disponible.
-        self.as_mut().set_instruments_json(QString::from(&instruments_json()));
+        let sf = self.rust().settings.soundfont.clone();
+        self.as_mut().set_instruments_json(QString::from(&instruments_json_for(&sf)));
     }
 
     pub fn set_soundfont(mut self: Pin<&mut Self>, path: &QString) {
@@ -1008,6 +1018,7 @@ impl qobject::MidiController {
         self.as_mut().set_soundfont_path(QString::from(&cleaned));
         self.as_mut().set_soundfont_ok(true);
         let _ = self.as_mut().rust_mut().rebuild_engine();
+        self.as_mut().set_instruments_json(QString::from(&instruments_json_for(&cleaned)));
         self.as_mut().persist();
         self.as_mut().refresh_devices();
         self.as_mut().set_status(QString::from(&format!("SoundFont ajouté : {cleaned}")));
@@ -1026,6 +1037,8 @@ impl qobject::MidiController {
             settings.soundfont = settings.soundfonts[settings.active_soundfont].clone();
         }
         let _ = self.as_mut().rust_mut().rebuild_engine();
+        let sf = self.rust().settings.soundfont.clone();
+        self.as_mut().set_instruments_json(QString::from(&instruments_json_for(&sf)));
         self.as_mut().persist();
         self.as_mut().refresh_devices();
     }
@@ -1050,9 +1063,9 @@ impl qobject::MidiController {
                 audio.set_active_soundfont(index);
             }
             // La liste d'instruments est réémise pour que l'interface se
-            // mette à jour quand le SoundFont change (même contenu, mais la
-            // liaison QML se réévalue).
-            self.as_mut().set_instruments_json(QString::from(&instruments_json()));
+            // mette à jour quand le SoundFont change.
+            let sf = self.rust().settings.soundfont.clone();
+            self.as_mut().set_instruments_json(QString::from(&instruments_json_for(&sf)));
             self.as_mut().persist();
         }
     }

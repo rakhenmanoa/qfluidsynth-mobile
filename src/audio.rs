@@ -270,6 +270,14 @@ struct FluidSettings {
 struct FluidSynth {
     _private: [u8; 0],
 }
+#[repr(C)]
+struct FluidSfont {
+    _private: [u8; 0],
+}
+#[repr(C)]
+struct FluidPreset {
+    _private: [u8; 0],
+}
 
 type FluidLogFn = unsafe extern "C" fn(c_int, *const c_char, *mut c_void);
 
@@ -283,6 +291,12 @@ extern "C" {
     fn new_fluid_synth(settings: *mut FluidSettings) -> *mut FluidSynth;
     fn delete_fluid_synth(synth: *mut FluidSynth);
     fn fluid_synth_sfload(synth: *mut FluidSynth, filename: *const c_char, reset_presets: c_int) -> c_int;
+    fn fluid_synth_get_sfont_by_id(synth: *mut FluidSynth, id: c_int) -> *mut FluidSfont;
+    fn fluid_sfont_iteration_start(sfont: *mut FluidSfont);
+    fn fluid_sfont_iteration_next(sfont: *mut FluidSfont) -> *mut FluidPreset;
+    fn fluid_preset_get_name(preset: *mut FluidPreset) -> *const c_char;
+    fn fluid_preset_get_banknum(preset: *mut FluidPreset) -> c_int;
+    fn fluid_preset_get_num(preset: *mut FluidPreset) -> c_int;
     fn fluid_synth_program_select(synth: *mut FluidSynth, chan: c_int, sfont_id: c_int, bank_num: c_int, preset_num: c_int) -> c_int;
     fn fluid_synth_noteon(synth: *mut FluidSynth, chan: c_int, key: c_int, vel: c_int) -> c_int;
     fn fluid_synth_noteoff(synth: *mut FluidSynth, chan: c_int, key: c_int) -> c_int;
@@ -438,6 +452,59 @@ pub fn validate_soundfont(path: &str) -> Result<(), String> {
         EngineOptions::default(),
     )
     .map(|_| ())
+}
+
+/// Énumère les presets (instruments) d'un SoundFont, pour peupler la liste
+/// de l'interface. Ne sont retenus que ceux du banc 0 (instruments mélodiques).
+pub fn list_soundfont_presets(path: &str) -> Vec<(String, u8)> {
+    let fluid = match create_fluid(
+        &[path.to_string()],
+        0,
+        48_000,
+        &SynthFxOptions::default(),
+        EngineOptions::default(),
+    ) {
+        Ok(f) => f,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let id = fluid.sfont_ids.first().copied().unwrap_or(-1);
+        if id >= 0 {
+            let sfont = fluid_synth_get_sfont_by_id(fluid.synth, id);
+            if !sfont.is_null() {
+                fluid_sfont_iteration_start(sfont);
+                loop {
+                    let preset = fluid_sfont_iteration_next(sfont);
+                    if preset.is_null() {
+                        break;
+                    }
+                    if fluid_preset_get_banknum(preset) != 0 {
+                        continue;
+                    }
+                    let num = fluid_preset_get_num(preset);
+                    if !(0..=127).contains(&num) {
+                        continue;
+                    }
+                    let name_ptr = fluid_preset_get_name(preset);
+                    let name = if name_ptr.is_null() {
+                        format!("Programme {num}")
+                    } else {
+                        std::ffi::CStr::from_ptr(name_ptr)
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    out.push((name, num as u8));
+                }
+            }
+        }
+    }
+    // Un programme ne doit apparaître qu'une fois (le premier rencontré).
+    out.sort_by_key(|preset| preset.1);
+    out.dedup_by_key(|preset| preset.1);
+    // `fluid` est libéré ici (Drop).
+    drop(fluid);
+    out
 }
 
 /// Libasound écrit ses diagnostics directement sur stderr, sans passer par
