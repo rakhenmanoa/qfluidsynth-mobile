@@ -761,7 +761,6 @@ ApplicationWindow {
                                 valueRole: "id"
                                 model: root.midiInputs
                                 currentIndex: root.midiIndex()
-                                onActivated: controller.apply_midi_input(currentValue)
                                 contentItem: Text {
                                     leftPadding: 14
                                     rightPadding: 30
@@ -786,6 +785,13 @@ ApplicationWindow {
                                 text: "Rafraîchir les périphériques"
                                 compact: true
                                 onClicked: controller.refresh_devices()
+                            }
+
+                            ActionButton {
+                                text: "Connecter"
+                                primary: true
+                                enabled: midiCombo.currentValue !== "" && midiCombo.currentValue !== undefined
+                                onClicked: controller.apply_midi_input(midiCombo.currentValue)
                             }
 
                             Rectangle {
