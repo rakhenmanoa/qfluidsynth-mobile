@@ -536,6 +536,9 @@ impl qobject::MidiController {
         } else {
             self.as_mut().set_status(QString::from(&crate::audio::describe_yamaha_port()));
         }
+        // La liste d'instruments est réémise pour que l'interface se mette
+        // à jour maintenant que l'audio est disponible.
+        self.as_mut().set_instruments_json(QString::from(&instruments_json()));
     }
 
     pub fn set_soundfont(mut self: Pin<&mut Self>, path: &QString) {
@@ -1042,9 +1045,14 @@ impl qobject::MidiController {
             let soundfont = self.rust().settings.soundfont.clone();
             self.as_mut().set_active_soundfont(index as i32);
             self.as_mut().set_soundfont_path(QString::from(&soundfont));
+            let _ = self.as_mut().rust_mut().ensure_audio();
             if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
                 audio.set_active_soundfont(index);
             }
+            // La liste d'instruments est réémise pour que l'interface se
+            // mette à jour quand le SoundFont change (même contenu, mais la
+            // liaison QML se réévalue).
+            self.as_mut().set_instruments_json(QString::from(&instruments_json()));
             self.as_mut().persist();
         }
     }

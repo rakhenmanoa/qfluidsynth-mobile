@@ -1313,6 +1313,7 @@ impl SynthAudio {
     pub fn set_fx_options(&self, fx: SynthFxOptions) {
         self.commands.push(AudioCommand::SetFxOptions(fx));
     }
+
 }
 
 #[cfg(test)]

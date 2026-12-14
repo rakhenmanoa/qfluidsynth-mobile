@@ -42,7 +42,9 @@ ApplicationWindow {
     palette.dark: bg
 
     property int currentTab: 0
-    property var instruments: []
+    readonly property var instruments: {
+        try { var p = JSON.parse(controller.instruments_json || "[]"); return p instanceof Array ? p : [] } catch (e) { return [] }
+    }
     readonly property var sampleRates: [44100, 48000, 88200, 96000]
     readonly property var bufferSizes: [64, 128, 256, 512, 1024]
     readonly property real latencyMs: controller.sample_rate > 0
@@ -171,11 +173,6 @@ ApplicationWindow {
     }
 
     Component.onCompleted: {
-        try {
-            instruments = JSON.parse(controller.instruments_json)
-        } catch (error) {
-            instruments = []
-        }
         controller.start()
     }
 
@@ -623,6 +620,7 @@ ApplicationWindow {
             spacing: 10
             TabButton { text: "Clavier MIDI"; Layout.fillWidth: true; selected: root.currentTab === 0; onClicked: root.currentTab = 0 }
             TabButton { text: "FluidSynth"; Layout.fillWidth: true; selected: root.currentTab === 1; onClicked: root.currentTab = 1 }
+            TabButton { text: "SoundFonts"; Layout.fillWidth: true; selected: root.currentTab === 2; onClicked: root.currentTab = 2 }
         }
 
         StackLayout {
@@ -943,195 +941,9 @@ ApplicationWindow {
                         }
                     }
 
-                    // ── SoundFonts ─────────────────────────────────────────────
-                    Card {
-                        implicitHeight: soundfontColumn.implicitHeight + 32
+                }
 
-                        ColumnLayout {
-                            id: soundfontColumn
-                            anchors.fill: parent
-                            anchors.margins: 16
-                            spacing: 10
-
-                            SectionTitle { text: "SoundFonts" }
-
-                            Text {
-                                Layout.fillWidth: true
-                                text: "Le SoundFont actif fournit les instruments du clavier."
-                                color: root.muted
-                                font.pixelSize: 12
-                                wrapMode: Text.WordWrap
-                            }
-
-                            FieldLabel { text: "SoundFont actif" }
-
-                            StyledCombo {
-                                id: sfCombo
-                                Layout.fillWidth: true
-                                model: root.soundfonts
-                                currentIndex: controller.active_soundfont
-                                onActivated: controller.apply_active_soundfont(index)
-                                contentItem: Text {
-                                    leftPadding: 14
-                                    rightPadding: 30
-                                    text: sfCombo.currentIndex >= 0 && sfCombo.currentIndex < root.soundfonts.length ? root.baseName(root.soundfonts[sfCombo.currentIndex]) : ""
-                                    color: root.text
-                                    font.pixelSize: 14
-                                    verticalAlignment: Text.AlignVCenter
-                                    elide: Text.ElideRight
-                                }
-                            }
-
-                            Repeater {
-                                model: root.soundfonts
-
-                                RowLayout {
-                                    required property int index
-                                    required property string modelData
-                                    Layout.fillWidth: true
-                                    spacing: 8
-
-                                    Rectangle {
-                                        width: 9
-                                        height: 9
-                                        radius: 5
-                                        color: index === controller.active_soundfont ? root.accent : root.border
-                                    }
-
-                                    Text {
-                                        Layout.fillWidth: true
-                                        text: root.baseName(modelData)
-                                        color: index === controller.active_soundfont ? root.text : root.muted
-                                        font.pixelSize: 13
-                                        elide: Text.ElideRight
-                                    }
-
-                                    ActionButton {
-                                        text: "Utiliser"
-                                        compact: true
-                                        visible: index !== controller.active_soundfont
-                                        onClicked: controller.apply_active_soundfont(index)
-                                    }
-
-                                    ActionButton {
-                                        text: "Retirer"
-                                        compact: true
-                                        danger: true
-                                        enabled: root.soundfonts.length > 1
-                                        onClicked: controller.remove_soundfont(index)
-                                    }
-                                }
-                            }
-
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 10
-
-                                ActionButton {
-                                    text: "Ajouter un SoundFont…"
-                                    compact: true
-                                    Layout.fillWidth: true
-                                    onClicked: soundfontDialog.open()
-                                }
-
-                                RowLayout {
-                                    spacing: 6
-
-                                    Rectangle {
-                                        width: 9
-                                        height: 9
-                                        radius: 5
-                                        color: controller.soundfont_ok ? root.accent : root.danger
-                                    }
-
-                                    Text {
-                                        text: controller.soundfont_ok ? "Chargeable" : "Invalide"
-                                        color: controller.soundfont_ok ? root.muted : root.danger
-                                        font.pixelSize: 12
-                                    }
-                                }
-                            }
-
-                            TextField {
-                                Layout.fillWidth: true
-                                text: controller.soundfont_path
-                                color: root.text
-                                placeholderText: "Chemin d'un fichier .sf2 / .sf3"
-                                placeholderTextColor: root.muted
-                                font.pixelSize: 13
-                                selectByMouse: true
-                                leftPadding: 12
-                                rightPadding: 12
-                                onEditingFinished: controller.set_soundfont(text)
-                                background: Rectangle {
-                                    implicitHeight: 44
-                                    radius: 12
-                                    color: root.field
-                                    border.width: 1
-                                    border.color: parent.activeFocus ? root.accent : root.border
-                                }
-                            }
-                        }
-                    }
-
-                    // ── Instrument ─────────────────────────────────────────────
-                    Card {
-                        implicitHeight: instrumentColumn.implicitHeight + 32
-
-                        ColumnLayout {
-                            id: instrumentColumn
-                            anchors.fill: parent
-                            anchors.margins: 16
-                            spacing: 12
-
-                            SectionTitle { text: "Instrument" }
-
-                            Text {
-                                text: "Programme General MIDI par défaut (canal 0)"
-                                color: root.muted
-                                font.pixelSize: 12
-                            }
-
-                            StyledCombo {
-                                Layout.fillWidth: true
-                                model: root.instrumentNames
-                                currentIndex: root.indexOfProgram(controller.program)
-                                onActivated: function (index) {
-                                    if (index >= 0 && index < root.instruments.length)
-                                        controller.choose_program(root.instruments[index].program)
-                                }
-                            }
-
-                            Text {
-                                Layout.fillWidth: true
-                                text: "Un changement de programme envoyé par le clavier reste prioritaire pendant la session."
-                                color: root.muted
-                                font.pixelSize: 12
-                                wrapMode: Text.WordWrap
-                            }
-
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 10
-
-                                ActionButton {
-                                    Layout.fillWidth: true
-                                    text: "Tester l'instrument"
-                                    primary: true
-                                    onClicked: controller.play_preview()
-                                }
-
-                                ActionButton {
-                                    Layout.fillWidth: true
-                                    text: "Arrêter"
-                                    onClicked: controller.stop_preview()
-                                }
-                            }
-                        }
-                    }
-
-                            }
-                        }
+            }
 
             // ── Onglet 1 : FluidSynth (effets + paramètres, façon qsynth) ──
             Flickable {
@@ -1385,6 +1197,212 @@ ApplicationWindow {
                                 spacing: 10
                                 ActionButton { text: "Tester l'instrument"; primary: true; Layout.fillWidth: true; onClicked: controller.play_preview() }
                                 ActionButton { text: "Arrêter"; Layout.fillWidth: true; onClicked: controller.stop_preview() }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── Onglet 2 : SoundFonts & instruments ───────────────────────
+            Flickable {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: width
+                contentHeight: soundfontPage.implicitHeight + 24
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+
+                ColumnLayout {
+                    id: soundfontPage
+                    x: 0
+                    y: 4
+                    width: parent.width
+                    spacing: 12
+
+
+                    // ── SoundFonts ─────────────────────────────────────────────
+                    Card {
+                        implicitHeight: soundfontColumn.implicitHeight + 32
+
+                        ColumnLayout {
+                            id: soundfontColumn
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 10
+
+                            SectionTitle { text: "SoundFonts" }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Le SoundFont actif fournit les instruments du clavier."
+                                color: root.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+
+                            FieldLabel { text: "SoundFont actif" }
+
+                            StyledCombo {
+                                id: sfCombo
+                                Layout.fillWidth: true
+                                model: root.soundfonts
+                                currentIndex: controller.active_soundfont
+                                onActivated: controller.apply_active_soundfont(index)
+                                contentItem: Text {
+                                    leftPadding: 14
+                                    rightPadding: 30
+                                    text: sfCombo.currentIndex >= 0 && sfCombo.currentIndex < root.soundfonts.length ? root.baseName(root.soundfonts[sfCombo.currentIndex]) : ""
+                                    color: root.text
+                                    font.pixelSize: 14
+                                    verticalAlignment: Text.AlignVCenter
+                                    elide: Text.ElideRight
+                                }
+                            }
+
+                            Repeater {
+                                model: root.soundfonts
+
+                                RowLayout {
+                                    required property int index
+                                    required property string modelData
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    Rectangle {
+                                        width: 9
+                                        height: 9
+                                        radius: 5
+                                        color: index === controller.active_soundfont ? root.accent : root.border
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: root.baseName(modelData)
+                                        color: index === controller.active_soundfont ? root.text : root.muted
+                                        font.pixelSize: 13
+                                        elide: Text.ElideRight
+                                    }
+
+                                    ActionButton {
+                                        text: "Utiliser"
+                                        compact: true
+                                        visible: index !== controller.active_soundfont
+                                        onClicked: controller.apply_active_soundfont(index)
+                                    }
+
+                                    ActionButton {
+                                        text: "Retirer"
+                                        compact: true
+                                        danger: true
+                                        enabled: root.soundfonts.length > 1
+                                        onClicked: controller.remove_soundfont(index)
+                                    }
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+
+                                ActionButton {
+                                    text: "Ajouter un SoundFont…"
+                                    compact: true
+                                    Layout.fillWidth: true
+                                    onClicked: soundfontDialog.open()
+                                }
+
+                                RowLayout {
+                                    spacing: 6
+
+                                    Rectangle {
+                                        width: 9
+                                        height: 9
+                                        radius: 5
+                                        color: controller.soundfont_ok ? root.accent : root.danger
+                                    }
+
+                                    Text {
+                                        text: controller.soundfont_ok ? "Chargeable" : "Invalide"
+                                        color: controller.soundfont_ok ? root.muted : root.danger
+                                        font.pixelSize: 12
+                                    }
+                                }
+                            }
+
+                            TextField {
+                                Layout.fillWidth: true
+                                text: controller.soundfont_path
+                                color: root.text
+                                placeholderText: "Chemin d'un fichier .sf2 / .sf3"
+                                placeholderTextColor: root.muted
+                                font.pixelSize: 13
+                                selectByMouse: true
+                                leftPadding: 12
+                                rightPadding: 12
+                                onEditingFinished: controller.set_soundfont(text)
+                                background: Rectangle {
+                                    implicitHeight: 44
+                                    radius: 12
+                                    color: root.field
+                                    border.width: 1
+                                    border.color: parent.activeFocus ? root.accent : root.border
+                                }
+                            }
+                        }
+                    }
+
+                    // ── Instrument ─────────────────────────────────────────────
+                    Card {
+                        implicitHeight: instrumentColumn.implicitHeight + 32
+
+                        ColumnLayout {
+                            id: instrumentColumn
+                            anchors.fill: parent
+                            anchors.margins: 16
+                            spacing: 12
+
+                            SectionTitle { text: "Instrument" }
+
+                            Text {
+                                text: "Programme General MIDI par défaut (canal 0)"
+                                color: root.muted
+                                font.pixelSize: 12
+                            }
+
+                            StyledCombo {
+                                Layout.fillWidth: true
+                                model: root.instrumentNames
+                                currentIndex: root.indexOfProgram(controller.program)
+                                onActivated: function (index) {
+                                    if (index >= 0 && index < root.instruments.length)
+                                        controller.choose_program(root.instruments[index].program)
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Un changement de programme envoyé par le clavier reste prioritaire pendant la session."
+                                color: root.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+
+                                ActionButton {
+                                    Layout.fillWidth: true
+                                    text: "Tester l'instrument"
+                                    primary: true
+                                    onClicked: controller.play_preview()
+                                }
+
+                                ActionButton {
+                                    Layout.fillWidth: true
+                                    text: "Arrêter"
+                                    onClicked: controller.stop_preview()
+                                }
                             }
                         }
                     }
