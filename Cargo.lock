@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "qfluidsynth-mobile"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "alsa",
  "cpal",
