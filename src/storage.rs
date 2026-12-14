@@ -40,6 +40,11 @@ pub struct Settings {
     #[serde(default = "default_local_control")]
     pub local_control: bool,
     pub program: u8,
+    /// Banque sf2 du preset courant du canal 0 (0 = mélodique GM,
+    /// 9 = rythmes, 128 = batterie/effets). Défaut 0 pour les anciennes
+    /// configurations.
+    #[serde(default)]
+    pub bank: u16,
     /// Options FluidSynth temps réel (onglet « FluidSynth »).
     #[serde(default)]
     pub fx: crate::audio::SynthFxOptions,
@@ -120,6 +125,7 @@ impl Default for Settings {
             gain: crate::audio::DEFAULT_GAIN,
             local_control: default_local_control(),
             program: 0,
+            bank: 0,
             fx: crate::audio::SynthFxOptions::default(),
             sample_rate: crate::audio::DEFAULT_SAMPLE_RATE,
             buffer_frames: crate::audio::DEFAULT_BUFFER_FRAMES,

@@ -234,6 +234,7 @@ pub const FX_PRESETS: &[FxPreset] = &[
 #[derive(Clone, Copy)]
 pub enum AudioCommand {
     StartPreview {
+        bank: u16,
         program: u8,
         seconds: f32,
     },
@@ -249,6 +250,7 @@ pub enum AudioCommand {
     },
     MidiProgramChange {
         channel: u8,
+        bank: u16,
         program: u8,
     },
     MidiAllNotesOff,
@@ -470,9 +472,25 @@ fn decode_cp1252(bytes: &[u8]) -> String {
     }).collect()
 }
 
-/// Énumère les presets (instruments) d'un SoundFont, pour peupler la liste
-/// de l'interface. Ne sont retenus que ceux du banc 0 (instruments mélodiques).
-pub fn list_soundfont_presets(path: &str) -> Vec<(String, u8)> {
+/// Un preset énuméré : nom, banque sf2 et numéro de programme.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sf2Preset {
+    pub name: String,
+    pub bank: u16,
+    pub program: u8,
+}
+
+/// Banques exposées dans l'interface : 0 = instruments mélodiques GM,
+/// 9 = rythmes (une seule entrée « Burst Noise » dans FluidR3_GM),
+/// 128 = batterie et effets sonores. Les autres banques (8, 16…) restent
+/// présentes dans le fichier mais ne sont pas proposées.
+pub const EXPOSED_BANKS: [u16; 3] = [0, 9, 128];
+
+/// Énumère les presets d'un SoundFont pour peupler les menus de
+/// l'interface. Seules les banques 0, 9 et 128 sont retenues ; les
+/// programmes restent dans 0..=127 (le numéro MIDI est sur 7 bits, même
+/// pour la banque 128 dont les kits portent les numéros 0, 1, 2…).
+pub fn list_soundfont_presets(path: &str) -> Vec<Sf2Preset> {
     let fluid = match create_fluid(
         &[path.to_string()],
         0,
@@ -495,7 +513,8 @@ pub fn list_soundfont_presets(path: &str) -> Vec<(String, u8)> {
                     if preset.is_null() {
                         break;
                     }
-                    if fluid_preset_get_banknum(preset) != 0 {
+                    let bank = fluid_preset_get_banknum(preset);
+                    if bank < 0 || !EXPOSED_BANKS.contains(&(bank as u16)) {
                         continue;
                     }
                     let num = fluid_preset_get_num(preset);
@@ -516,14 +535,16 @@ pub fn list_soundfont_presets(path: &str) -> Vec<(String, u8)> {
                             Err(_) => decode_cp1252(bytes).trim().to_string(),
                         }
                     };
-                    out.push((name, num as u8));
+                    out.push(Sf2Preset { name, bank: bank as u16, program: num as u8 });
                 }
             }
         }
     }
-    // Un programme ne doit apparaître qu'une fois (le premier rencontré).
-    out.sort_by_key(|preset| preset.1);
-    out.dedup_by_key(|preset| preset.1);
+    // Un couple (banque, programme) ne doit apparaître qu'une fois
+    // (le premier rencontré) : tri par banque puis par programme, comme
+    // l'ordre des menus de l'interface.
+    out.sort_by_key(|preset| (preset.bank, preset.program));
+    out.dedup_by_key(|preset| (preset.bank, preset.program));
     // `fluid` est libéré ici (Drop).
     drop(fluid);
     out
@@ -850,10 +871,11 @@ pub fn describe_yamaha_port() -> String {
 
 struct Player {
     fluid: Fluid,
+    channel_bank: [u16; 16],
     channel_program: [u8; 16],
     /// Dernier programme réellement sélectionné par canal (`None` = à
     /// resélectionner, après un changement de SoundFont).
-    selected_program: [Option<u8>; 16],
+    selected_program: [Option<(u16, u8)>; 16],
     active_sfont: usize,
     gain: f32,
     fx: SynthFxOptions,
@@ -877,6 +899,7 @@ impl Player {
         let active = fluid.active;
         Self {
             fluid,
+            channel_bank: [0; 16],
             channel_program: [0; 16],
             selected_program: [None; 16],
             active_sfont: active,
@@ -905,20 +928,21 @@ impl Player {
         (self.sample_rate as f32 * NOTE_SECONDS).round().max(1.0) as u32
     }
 
-    /// Sélectionne le programme du canal, sans refaire l'appel FluidSynth
-    /// quand il est déjà en place : sans ce garde-fou, chaque note jouée
-    /// relançait une recherche de preset dans le callback audio.
-    fn select_program(&mut self, channel: u8, program: u8) {
+    /// Sélectionne le preset (banque, programme) du canal, sans refaire
+    /// l'appel FluidSynth quand il est déjà en place : sans ce garde-fou,
+    /// chaque note jouée relançait une recherche de preset dans le callback
+    /// audio.
+    fn select_program(&mut self, channel: u8, bank: u16, program: u8) {
         let channel_index = channel as usize;
-        if self.selected_program[channel_index] == Some(program) {
+        if self.selected_program[channel_index] == Some((bank, program)) {
             return;
         }
         let sfont = self.fluid.sfont_ids.get(self.active_sfont).copied().unwrap_or(-1);
         if sfont < 0 { return; }
         unsafe {
-            fluid_synth_program_select(self.fluid.synth, channel as c_int, sfont, 0, program as c_int);
+            fluid_synth_program_select(self.fluid.synth, channel as c_int, sfont, bank as c_int, program as c_int);
         }
-        self.selected_program[channel_index] = Some(program);
+        self.selected_program[channel_index] = Some((bank, program));
     }
 
     fn apply_gain(&self) {
@@ -957,9 +981,9 @@ impl Player {
         self.step = 0;
     }
 
-    fn start_preview(&mut self, program: u8, seconds: f32) {
+    fn start_preview(&mut self, bank: u16, program: u8, seconds: f32) {
         self.stop_preview();
-        self.select_program(0, program);
+        self.select_program(0, bank, program);
         self.apply_gain();
         self.playing_preview = true;
         self.step = 0;
@@ -973,23 +997,25 @@ impl Player {
 
     fn apply(&mut self, command: AudioCommand) {
         match command {
-            AudioCommand::StartPreview { program, seconds } => self.start_preview(program, seconds),
+            AudioCommand::StartPreview { bank, program, seconds } => self.start_preview(bank, program, seconds),
             AudioCommand::StopPreview => self.stop_preview(),
             AudioCommand::MidiNoteOn { channel, note, velocity } => {
                 if velocity == 0 {
                     unsafe { fluid_synth_noteoff(self.fluid.synth, channel as c_int, note as c_int); }
                 } else {
+                    let bank = self.channel_bank[channel as usize];
                     let program = self.channel_program[channel as usize];
-                    self.select_program(channel, program);
+                    self.select_program(channel, bank, program);
                     unsafe { fluid_synth_noteon(self.fluid.synth, channel as c_int, note as c_int, velocity as c_int); }
                 }
             }
             AudioCommand::MidiNoteOff { channel, note } => {
                 unsafe { fluid_synth_noteoff(self.fluid.synth, channel as c_int, note as c_int); }
             }
-            AudioCommand::MidiProgramChange { channel, program } => {
+            AudioCommand::MidiProgramChange { channel, bank, program } => {
+                self.channel_bank[channel as usize] = bank;
                 self.channel_program[channel as usize] = program;
-                self.select_program(channel, program);
+                self.select_program(channel, bank, program);
             }
 
             AudioCommand::MidiAllNotesOff => {
@@ -1010,7 +1036,7 @@ impl Player {
                     // resélectionnés sur le nouveau fichier.
                     self.selected_program = [None; 16];
                     for ch in 0..16u8 {
-                        self.select_program(ch, self.channel_program[ch as usize]);
+                        self.select_program(ch, self.channel_bank[ch as usize], self.channel_program[ch as usize]);
                     }
                 }
             }
@@ -1374,14 +1400,14 @@ impl SynthAudio {
         }
     }
 
-    pub fn start_preview(&self, program: u8, seconds: f32) {
-        self.commands.push(AudioCommand::StartPreview { program, seconds });
+    pub fn start_preview(&self, bank: u16, program: u8, seconds: f32) {
+        self.commands.push(AudioCommand::StartPreview { bank, program, seconds });
     }
     pub fn stop_preview(&self) {
         self.commands.push(AudioCommand::StopPreview);
     }
-    pub fn midi_program_change(&self, channel: u8, program: u8) {
-        self.commands.push(AudioCommand::MidiProgramChange { channel, program });
+    pub fn midi_program_change(&self, channel: u8, bank: u16, program: u8) {
+        self.commands.push(AudioCommand::MidiProgramChange { channel, bank, program });
     }
     pub fn midi_note_on(&self, channel: u8, note: u8, velocity: u8) {
         self.commands.push(AudioCommand::MidiNoteOn {
@@ -1893,14 +1919,17 @@ mod fx_tests {
         let Some(sf) = test_soundfont() else { return };
         let _guard = AUDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let presets = list_soundfont_presets(&sf);
-        assert!(!presets.is_empty(), "le SoundFont de test doit avoir des presets banc 0");
-        let programs: Vec<u8> = presets.iter().map(|(_, p)| *p).collect();
-        let mut sorted = programs.clone();
+        assert!(!presets.is_empty(), "le SoundFont de test doit avoir des presets");
+        // Triés par (banque, programme), uniques, numéros MIDI sur 7 bits
+        // et banques limitées à celles exposées dans l'interface.
+        let keys: Vec<(u16, u8)> = presets.iter().map(|p| (p.bank, p.program)).collect();
+        let mut sorted = keys.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(programs, sorted, "programmes triés et uniques");
-        assert!(programs.iter().all(|p| *p <= 127));
-        assert!(presets.iter().all(|(name, _)| !name.trim().is_empty()));
+        assert_eq!(keys, sorted, "(banque, programme) triés et uniques");
+        assert!(keys.iter().all(|(_, program)| *program <= 127));
+        assert!(presets.iter().all(|p| EXPOSED_BANKS.contains(&p.bank)));
+        assert!(presets.iter().all(|p| !p.name.trim().is_empty()));
     }
 
 }

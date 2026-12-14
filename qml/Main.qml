@@ -53,6 +53,21 @@ ApplicationWindow {
     readonly property var instrumentNames: instruments.map(function (item) {
         return item.name
     })
+    // Presets par banque exposée dans l'interface : 0 mélodique, 9 rythmes,
+    // 128 batterie/effets. Un SoundFont sans banque 9 ou 128 masque le
+    // menu correspondant plutôt que de le laisser vide.
+    readonly property var rhythmPresets: instruments.filter(function (item) {
+        return item.bank === 9
+    })
+    readonly property var drumPresets: instruments.filter(function (item) {
+        return item.bank === 128
+    })
+    readonly property var rhythmNames: rhythmPresets.map(function (item) {
+        return item.name
+    })
+    readonly property var drumNames: drumPresets.map(function (item) {
+        return item.name
+    })
     readonly property var outputDevices: {
         try { var p = JSON.parse(controller.output_devices_json || "[]"); return p instanceof Array ? p : [] } catch (e) { return [] }
     }
@@ -122,7 +137,16 @@ ApplicationWindow {
 
     function indexOfProgram(program) {
         for (var i = 0; i < instruments.length; ++i) {
-            if (instruments[i].program === program)
+            if (instruments[i].program === program && instruments[i].bank === 0)
+                return i
+        }
+        return 0
+    }
+
+    function indexInBank(bank, program) {
+        var list = bank === 9 ? rhythmPresets : bank === 128 ? drumPresets : []
+        for (var i = 0; i < list.length; ++i) {
+            if (list[i].program === program)
                 return i
         }
         return 0
@@ -1370,18 +1394,57 @@ ApplicationWindow {
                             SectionTitle { text: "Instrument" }
 
                             Text {
-                                text: "Programme General MIDI par défaut (canal 0)"
+                                text: "Programme par défaut du canal 0 : instrument (banque 0), rythme (banque 9) ou kit batterie/effets (banque 128) du SoundFont actif."
                                 color: root.muted
                                 font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
                             }
 
+                            FieldLabel { text: "Instrument" }
                             StyledCombo {
                                 Layout.fillWidth: true
                                 model: root.instrumentNames
-                                currentIndex: root.indexOfProgram(controller.program)
+                                currentIndex: controller.bank === 0
+                                    ? root.indexOfProgram(controller.program)
+                                    : 0
                                 onActivated: function (index) {
                                     if (index >= 0 && index < root.instruments.length)
-                                        controller.choose_program(root.instruments[index].program)
+                                        controller.choose_program(0, root.instruments[index].program)
+                                }
+                            }
+
+                            FieldLabel {
+                                text: "Rythmes (banque 9)"
+                                visible: root.rhythmPresets.length > 0
+                            }
+                            StyledCombo {
+                                Layout.fillWidth: true
+                                visible: root.rhythmPresets.length > 0
+                                model: root.rhythmNames
+                                currentIndex: controller.bank === 9
+                                    ? root.indexInBank(9, controller.program)
+                                    : 0
+                                onActivated: function (index) {
+                                    if (index >= 0 && index < root.rhythmPresets.length)
+                                        controller.choose_program(9, root.rhythmPresets[index].program)
+                                }
+                            }
+
+                            FieldLabel {
+                                text: "Batterie / effets sonores (banque 128)"
+                                visible: root.drumPresets.length > 0
+                            }
+                            StyledCombo {
+                                Layout.fillWidth: true
+                                visible: root.drumPresets.length > 0
+                                model: root.drumNames
+                                currentIndex: controller.bank === 128
+                                    ? root.indexInBank(128, controller.program)
+                                    : 0
+                                onActivated: function (index) {
+                                    if (index >= 0 && index < root.drumPresets.length)
+                                        controller.choose_program(128, root.drumPresets[index].program)
                                 }
                             }
 

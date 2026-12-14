@@ -29,6 +29,8 @@ RÉGLAGES (enregistrés immédiatement)
       --interp N            interpolation : 0 aucune, 1 linéaire, 4 (4e ordre), 7 (7e ordre)
       --cores N             threads de rendu FluidSynth (1 à 16)
       --program N           instrument General MIDI du canal 0 (0 à 127)
+      --bank N              banque sf2 du canal 0 : 0 mélodique, 9 rythmes,
+                            128 batterie/effets sonores (défaut 0)
       --midi-input ID|NOM   clavier : identifiant de --list, ou partie du nom
       --output NOM          sortie audio (vide = sortie par défaut)
       --soundfont CHEMIN    ajoute et active un SoundFont .sf2
@@ -159,6 +161,12 @@ pub fn run() -> Option<i32> {
                     return Err("programme MIDI attendu entre 0 et 127".to_string());
                 }
                 config.settings.program = program;
+                changed = true;
+                Ok(())
+            }),
+            "--bank" => value(&args, &mut index).and_then(|value| {
+                let bank = parse_number::<u16>(value, "--bank")?;
+                config.settings.bank = bank;
                 changed = true;
                 Ok(())
             }),
@@ -401,10 +409,11 @@ fn render_status(settings: &Settings) -> String {
     #[allow(deprecated)]
     let program_name = crate::bridge::INSTRUMENTS
         .iter()
-        .find(|(_, program)| *program == settings.program)
+        .find(|(_, program)| settings.bank == 0 && *program == settings.program)
         .map(|(name, _)| *name);
     out.push_str(&format!(
-        "Instrument (GM)    : {} ({})\n",
+        "Instrument (GM)    : banque {} programme {} ({})\n",
+        settings.bank,
         settings.program,
         program_name.unwrap_or("instrument General MIDI")
     ));
@@ -615,9 +624,12 @@ fn play_test_tone(settings: &Settings, seconds: f32) -> Result<(), String> {
         audio::CommandSender::default(),
     )?;
     println!("Sortie obtenue : {}", audio.describe());
-    audio.midi_program_change(0, settings.program);
-    audio.start_preview(settings.program, seconds);
-    println!("Essai sonore : instrument {} pendant {seconds} s…", settings.program);
+    audio.midi_program_change(0, settings.bank, settings.program);
+    audio.start_preview(settings.bank, settings.program, seconds);
+    println!(
+        "Essai sonore : banque {} instrument {} pendant {seconds} s…", 
+        settings.bank, settings.program
+    );
     std::thread::sleep(std::time::Duration::from_secs_f32(seconds + 0.5));
     audio.stop_preview();
     // Un flux muet mais en erreur doit se voir dans le code de sortie : la

@@ -15,6 +15,7 @@ pub mod qobject {
         #[qproperty(QString, soundfont_path)]
         #[qproperty(bool, soundfont_ok)]
         #[qproperty(QString, instruments_json)]
+        #[qproperty(i32, bank)]
         #[qproperty(i32, program)]
         #[qproperty(QString, output_device)]
         #[qproperty(f32, gain)]
@@ -55,7 +56,7 @@ pub mod qobject {
         fn set_soundfont(self: Pin<&mut MidiController>, path: &QString);
 
         #[qinvokable]
-        fn choose_program(self: Pin<&mut MidiController>, program: i32);
+        fn choose_program(self: Pin<&mut MidiController>, bank: i32, program: i32);
 
         #[qinvokable]
         fn play_preview(self: Pin<&mut MidiController>);
@@ -148,7 +149,7 @@ use alsa;
 use cxx_qt::CxxQtType;
 use cxx_qt_lib::QString;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 /// Instruments General MIDI de repli pour l'affichage CLI uniquement :
@@ -288,15 +289,25 @@ fn custom_presets_json(presets: &[crate::storage::CustomPreset]) -> String {
     serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
 }
 
-/// Construit la liste des instruments depuis les presets réels du SoundFont
-/// actif : aucun repli sur une liste General MIDI fixe. Un SoundFont absent
-/// ou sans preset banc 0 donne une liste vide plutôt qu'une liste
-/// d'instruments que le moteur ne peut pas jouer.
+/// Construit la liste des presets depuis le SoundFont actif : aucun repli
+/// sur une liste General MIDI fixe. Chaque entrée porte sa banque sf2
+/// (0, 9 ou 128) et son programme ; un SoundFont absent donne une liste
+/// vide plutôt qu'une liste que le moteur ne peut pas jouer.
 fn instruments_json_for(path: &str) -> String {
     let presets = crate::audio::list_soundfont_presets(path);
+    instruments_json(&presets)
+}
+
+fn instruments_json(presets: &[crate::audio::Sf2Preset]) -> String {
     let values: Vec<serde_json::Value> = presets
         .iter()
-        .map(|(name, program)| serde_json::json!({ "name": name, "program": program }))
+        .map(|preset| {
+            serde_json::json!({
+                "name": preset.name,
+                "bank": preset.bank,
+                "program": preset.program,
+            })
+        })
         .collect();
     serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
 }
@@ -312,17 +323,32 @@ fn active_soundfont_path(settings: &crate::storage::Settings) -> String {
         .unwrap_or_else(|| settings.soundfont.clone())
 }
 
-/// Ramène un programme enregistré sur un preset réellement présent dans la
-/// liste d'instruments fournie : le programme sauvegardé avec un autre
-/// SoundFont (ex. 20) n'existe pas forcément dans celui-ci (ex. « Green
-/// Positive » n'a que les programmes 0–4) — sans cela la liste afficherait
-/// le premier instrument alors que le canal jouerait un programme absent.
-fn clamp_program_to_presets(program: u8, presets: &[(String, u8)]) -> u8 {
-    if presets.iter().any(|(_, p)| *p == program) {
-        program
-    } else {
-        presets.first().map(|(_, p)| *p).unwrap_or(program)
+/// Ramène le couple (banque, programme) enregistré sur un preset
+/// réellement présent dans la liste fournie : celui-ci a pu être choisi
+/// avec un autre SoundFont (ex. programme 20 banque 0, absent de « Green
+/// Positive »). Ordre de repli : le couple exact, sinon le premier preset
+/// de la banque demandée, sinon ceux des banques 0, 9 puis 128 dans cet
+/// ordre, sinon le premier preset du fichier.
+fn clamp_preset_to_presets(
+    bank: u16,
+    program: u8,
+    presets: &[crate::audio::Sf2Preset],
+) -> (u16, u8) {
+    if presets.iter().any(|p| p.bank == bank && p.program == program) {
+        return (bank, program);
     }
+    if let Some(preset) = presets.iter().find(|p| p.bank == bank) {
+        return (preset.bank, preset.program);
+    }
+    for fallback in [0u16, 9, 128] {
+        if let Some(preset) = presets.iter().find(|p| p.bank == fallback) {
+            return (preset.bank, preset.program);
+        }
+    }
+    presets
+        .first()
+        .map(|p| (p.bank, p.program))
+        .unwrap_or((bank, program))
 }
 
 /// Décode une URL `file://` venant d'un sélecteur de fichiers Qt.
@@ -354,6 +380,7 @@ pub struct MidiControllerRust {
     soundfont_path: QString,
     soundfont_ok: bool,
     instruments_json: QString,
+    bank: i32,
     program: i32,
     output_device: QString,
     gain: f32,
@@ -414,6 +441,11 @@ pub struct MidiControllerRust {
     /// Touches actuellement enfoncées sur le clavier, lues par le clavier
     /// visuel de l'interface.
     notes: Arc<NoteState>,
+    /// Banque courante du canal 0 (0, 9 ou 128), lue par le fil MIDI
+    /// d'entrée quand le clavier physique envoie un changement de
+    /// programme : la banque choisie dans l'interface est conservée pour
+    /// que les kits batterie restent jouables.
+    current_bank: Arc<AtomicU16>,
     /// Dernière liste publiée : l'interface n'est réécrite que sur changement.
     last_notes: Vec<u8>,
 }
@@ -427,8 +459,14 @@ impl Default for MidiControllerRust {
         let active_path = active_soundfont_path(&config.settings);
         config.settings.soundfont = active_path.clone();
         let presets = crate::audio::list_soundfont_presets(&active_path);
-        config.settings.program =
-            clamp_program_to_presets(config.settings.program, &presets);
+        let (bank, program) = clamp_preset_to_presets(
+            config.settings.bank,
+            config.settings.program,
+            &presets,
+        );
+        config.settings.bank = bank;
+        config.settings.program = program;
+        let current_bank = bank;
         let soundfont_ok = crate::storage::validate_soundfont(&active_path).is_ok();
         let status = if soundfont_ok {
             "Prêt — choisissez votre clavier MIDI USB dans Entrée MIDI.".to_string()
@@ -442,6 +480,7 @@ impl Default for MidiControllerRust {
             soundfont_path: QString::from(&config.settings.soundfont),
             soundfont_ok,
             instruments_json: QString::from(&instruments_json_for(&config.settings.soundfont)),
+            bank: config.settings.bank as i32,
             program: config.settings.program as i32,
             output_device: QString::from(&config.settings.output_device),
             gain: config.settings.gain,
@@ -488,6 +527,7 @@ impl Default for MidiControllerRust {
             last_rebuild: None,
             rebuild_backoff_ms: 0,
             notes: Arc::new(NoteState::default()),
+            current_bank: Arc::new(AtomicU16::new(current_bank)),
             last_notes: Vec::new(),
         }
     }
@@ -592,42 +632,54 @@ impl qobject::MidiController {
             let path = active_soundfont_path(&self.rust().settings);
             crate::audio::list_soundfont_presets(&path)
         };
-        let program = clamp_program_to_presets(self.rust().settings.program, &presets);
+        let (bank, program) = clamp_preset_to_presets(
+            self.rust().settings.bank,
+            self.rust().settings.program,
+            &presets,
+        );
+        self.as_mut().rust_mut().settings.bank = bank;
         self.as_mut().rust_mut().settings.program = program;
+        self.as_mut().rust().current_bank.store(bank, Ordering::Relaxed);
+        self.as_mut().set_bank(bank as i32);
         self.as_mut().set_program(program as i32);
         if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
-            audio.midi_program_change(0, program);
+            audio.midi_program_change(0, bank, program);
         }
-        let values: Vec<serde_json::Value> = presets
-            .iter()
-            .map(|(name, program)| serde_json::json!({ "name": name, "program": program }))
-            .collect();
-        let json = serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string());
-        self.as_mut().set_instruments_json(QString::from(&json));
+        self.as_mut()
+            .set_instruments_json(QString::from(&instruments_json(&presets)));
     }
 
     pub fn set_soundfont(mut self: Pin<&mut Self>, path: &QString) {
         self.as_mut().add_soundfont(path);
     }
 
-    pub fn choose_program(mut self: Pin<&mut Self>, program: i32) {
+    /// Choisit un preset (banque, programme) du canal 0 : le menu
+    /// « Instrument » (banque 0), « Rythmes » (banque 9) ou « Batterie /
+    /// effets sonores » (banque 128) passe ce couple, et la banque est
+    /// persistée avec le programme.
+    pub fn choose_program(mut self: Pin<&mut Self>, bank: i32, program: i32) {
+        let bank = bank.clamp(0, 255) as u16;
         let program = program.clamp(0, 127) as u8;
+        self.as_mut().rust_mut().settings.bank = bank;
         self.as_mut().rust_mut().settings.program = program;
+        self.as_mut().rust().current_bank.store(bank, Ordering::Relaxed);
+        self.as_mut().set_bank(bank as i32);
         self.as_mut().set_program(program as i32);
         if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
-            audio.midi_program_change(0, program);
+            audio.midi_program_change(0, bank, program);
         }
         self.as_mut().persist();
     }
 
     pub fn play_preview(mut self: Pin<&mut Self>) {
+        let bank = self.rust().settings.bank;
         let program = self.rust().settings.program;
         match self.as_mut().rust_mut().ensure_audio() {
             Ok(()) => {
                 if let Some(audio) = self.as_mut().rust_mut().audio.as_mut() {
-                    // Réapplique le programme courant sur le canal 0.
-                    audio.midi_program_change(0, program);
-                    audio.start_preview(program, 4.0);
+                    // Réapplique le preset courant sur le canal 0.
+                    audio.midi_program_change(0, bank, program);
+                    audio.start_preview(bank, program, 4.0);
                 }
                 self.as_mut().set_soundfont_ok(true);
                 self.as_mut().set_status(QString::from(
@@ -1031,11 +1083,12 @@ impl qobject::MidiController {
                 self.as_mut().set_sample_rate(actual.map(|a| a.sample_rate).unwrap_or(0) as i32);
                 self.as_mut()
                     .set_buffer_frames(actual.map(|a| a.buffer_frames).unwrap_or(0) as i32);
-                // Le nouveau moteur repart sur le programme enregistré, sinon
+                // Le nouveau moteur repart sur le preset enregistré, sinon
                 // l'instrument choisi serait perdu à chaque réglage.
+                let bank = self.rust().settings.bank;
                 let program = self.rust().settings.program;
                 if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
-                    audio.midi_program_change(0, program);
+                    audio.midi_program_change(0, bank, program);
                 }
                 self.as_mut().set_status(QString::from(&format!(
                     "{subject} appliquée : {described}."
@@ -1163,6 +1216,7 @@ impl qobject::MidiController {
             {
                 let producer = self.rust().commands.clone();
                 let held = Arc::clone(&self.rust().notes);
+                let held_bank = Arc::clone(&self.rust().current_bank);
                 let stop = Arc::new(AtomicBool::new(false));
                 let stop_clone = Arc::clone(&stop);
                 let id_for_thread = id.clone();
@@ -1233,7 +1287,17 @@ impl qobject::MidiController {
                                         }
                                         alsa::seq::EventType::Pgmchange => {
                                             if let Some(c) = ev.get_data::<EvCtrl>() {
-                                                producer.push(AudioCommand::MidiProgramChange { channel: c.channel, program: c.value as u8 });
+                                                // Le clavier physique change le
+                                                // programme du canal ; la banque
+                                                // reste celle choisie dans
+                                                // l'interface (le Yamaha n'envoie
+                                                // pas de CC0/CC32 utile ici).
+                                                let bank = if c.channel == 0 {
+                                                    held_bank.load(Ordering::Relaxed)
+                                                } else {
+                                                    0
+                                                };
+                                                producer.push(AudioCommand::MidiProgramChange { channel: c.channel, bank, program: c.value as u8 });
                                             }
                                         }
                                         alsa::seq::EventType::Controller => {
