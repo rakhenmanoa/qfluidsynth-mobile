@@ -1,6 +1,6 @@
 # Maintainer: rakhenmanoa
 pkgname=qfluidsynth-mobile
-pkgver=0.1.6
+pkgver=0.1.7
 pkgrel=1
 pkgdesc="Contrôleur de clavier MIDI USB sous Linux (Rust + Qt 6 QML, FluidSynth)"
 arch=('x86_64' 'aarch64')
