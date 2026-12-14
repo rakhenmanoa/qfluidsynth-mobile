@@ -119,7 +119,7 @@ ou, pour seulement produire le fichier :
 ```bash
 cd packaging
 PKGEXT='.pkg.tar.xz' makepkg -sf
-sudo pacman -U qfluidsynth-mobile-0.1.4-1-x86_64.pkg.tar.zst
+sudo pacman -U qfluidsynth-mobile-0.1.5-1-x86_64.pkg.tar.zst
 ```
 
 Le `PKGBUILD` désactive `CFLAGS`/`CXXFLAGS`/`LDFLAGS` de `makepkg.conf`

@@ -1,6 +1,6 @@
 [package]
 name = "qfluidsynth-mobile"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "Contrôleur de clavier MIDI USB sous Linux : FluidSynth reçoit les notes du clavier ALSA et les synthétise via un SoundFont"
 
