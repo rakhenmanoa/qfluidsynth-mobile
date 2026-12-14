@@ -398,6 +398,7 @@ fn render_status(settings: &Settings) -> String {
         settings.gain,
         audio::MAX_GAIN
     ));
+    #[allow(deprecated)]
     let program_name = crate::bridge::INSTRUMENTS
         .iter()
         .find(|(_, program)| *program == settings.program)

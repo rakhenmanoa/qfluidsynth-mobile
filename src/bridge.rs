@@ -151,7 +151,11 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
-/// Instruments General MIDI proposés dans l'interface (programme 0–127).
+/// Instruments General MIDI de repli pour l'affichage CLI uniquement :
+/// l'interface ne doit lister QUE les presets du SoundFont actif
+/// (`list_soundfont_presets`), jamais cette liste fixe, qui prétendrait
+/// que des instruments absents du fichier sont disponibles.
+#[deprecated(note = "affichage CLI uniquement ; l'interface liste les presets du SoundFont actif")]
 pub const INSTRUMENTS: &[(&str, u8)] = &[
     ("Piano acoustique", 0),
     ("Piano électrique", 4),
@@ -284,21 +288,41 @@ fn custom_presets_json(presets: &[crate::storage::CustomPreset]) -> String {
     serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
 }
 
+/// Construit la liste des instruments depuis les presets réels du SoundFont
+/// actif : aucun repli sur une liste General MIDI fixe. Un SoundFont absent
+/// ou sans preset banc 0 donne une liste vide plutôt qu'une liste
+/// d'instruments que le moteur ne peut pas jouer.
 fn instruments_json_for(path: &str) -> String {
     let presets = crate::audio::list_soundfont_presets(path);
-    let source: Vec<(String, u8)> = if presets.is_empty() {
-        INSTRUMENTS
-            .iter()
-            .map(|(name, program)| (name.to_string(), *program))
-            .collect()
-    } else {
-        presets
-    };
-    let values: Vec<serde_json::Value> = source
+    let values: Vec<serde_json::Value> = presets
         .iter()
         .map(|(name, program)| serde_json::json!({ "name": name, "program": program }))
         .collect();
     serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Chemin du SoundFont actif, dérivé de l'index actif et non du champ
+/// `soundfont` enregistré : les deux peuvent diverger si la configuration
+/// a été retouchée à la main, et c'est l'index qui pilote le moteur.
+fn active_soundfont_path(settings: &crate::storage::Settings) -> String {
+    settings
+        .soundfonts
+        .get(settings.active_soundfont)
+        .cloned()
+        .unwrap_or_else(|| settings.soundfont.clone())
+}
+
+/// Ramène un programme enregistré sur un preset réellement présent dans la
+/// liste d'instruments fournie : le programme sauvegardé avec un autre
+/// SoundFont (ex. 20) n'existe pas forcément dans celui-ci (ex. « Green
+/// Positive » n'a que les programmes 0–4) — sans cela la liste afficherait
+/// le premier instrument alors que le canal jouerait un programme absent.
+fn clamp_program_to_presets(program: u8, presets: &[(String, u8)]) -> u8 {
+    if presets.iter().any(|(_, p)| *p == program) {
+        program
+    } else {
+        presets.first().map(|(_, p)| *p).unwrap_or(program)
+    }
 }
 
 /// Décode une URL `file://` venant d'un sélecteur de fichiers Qt.
@@ -396,8 +420,16 @@ pub struct MidiControllerRust {
 
 impl Default for MidiControllerRust {
     fn default() -> Self {
-        let config = crate::storage::load();
-        let soundfont_ok = crate::storage::validate_soundfont(&config.settings.soundfont).is_ok();
+        let mut config = crate::storage::load();
+        // Le SoundFont actif est celui pointé par l'index, pas le champ
+        // `soundfont` copié à côté : les deux peuvent diverger dans un
+        // fichier retouché à la main, et c'est l'index qui pilote le moteur.
+        let active_path = active_soundfont_path(&config.settings);
+        config.settings.soundfont = active_path.clone();
+        let presets = crate::audio::list_soundfont_presets(&active_path);
+        config.settings.program =
+            clamp_program_to_presets(config.settings.program, &presets);
+        let soundfont_ok = crate::storage::validate_soundfont(&active_path).is_ok();
         let status = if soundfont_ok {
             "Prêt — choisissez votre clavier MIDI USB dans Entrée MIDI.".to_string()
         } else {
@@ -547,8 +579,31 @@ impl qobject::MidiController {
         }
         // La liste d'instruments est réémise pour que l'interface se mette
         // à jour maintenant que l'audio est disponible.
-        let sf = self.rust().settings.soundfont.clone();
-        self.as_mut().set_instruments_json(QString::from(&instruments_json_for(&sf)));
+        self.as_mut().refresh_instruments_for_active();
+    }
+
+    /// Réémet la liste d'instruments pour le SoundFont actif et ramène le
+    /// programme courant sur un preset réellement présent dans ce fichier.
+    /// Appelé à chaque changement de SoundFont actif (défaut, `start`,
+    /// ajout, retrait, sélection) pour que la liste ne contienne que les
+    /// instruments du fichier actif.
+    fn refresh_instruments_for_active(mut self: Pin<&mut Self>) {
+        let presets = {
+            let path = active_soundfont_path(&self.rust().settings);
+            crate::audio::list_soundfont_presets(&path)
+        };
+        let program = clamp_program_to_presets(self.rust().settings.program, &presets);
+        self.as_mut().rust_mut().settings.program = program;
+        self.as_mut().set_program(program as i32);
+        if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
+            audio.midi_program_change(0, program);
+        }
+        let values: Vec<serde_json::Value> = presets
+            .iter()
+            .map(|(name, program)| serde_json::json!({ "name": name, "program": program }))
+            .collect();
+        let json = serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string());
+        self.as_mut().set_instruments_json(QString::from(&json));
     }
 
     pub fn set_soundfont(mut self: Pin<&mut Self>, path: &QString) {
@@ -1018,7 +1073,8 @@ impl qobject::MidiController {
         self.as_mut().set_soundfont_path(QString::from(&cleaned));
         self.as_mut().set_soundfont_ok(true);
         let _ = self.as_mut().rust_mut().rebuild_engine();
-        self.as_mut().set_instruments_json(QString::from(&instruments_json_for(&cleaned)));
+        // La liste ne contient que les presets du SoundFont nouvellement actif.
+        self.as_mut().refresh_instruments_for_active();
         self.as_mut().persist();
         self.as_mut().refresh_devices();
         self.as_mut().set_status(QString::from(&format!("SoundFont ajouté : {cleaned}")));
@@ -1031,14 +1087,19 @@ impl qobject::MidiController {
             if settings.soundfonts.len() <= 1 { return; }
             if index >= settings.soundfonts.len() { return; }
             settings.soundfonts.remove(index);
-            if settings.active_soundfont >= settings.soundfonts.len() {
+            if index < settings.active_soundfont {
+                // L'actif glisse d'une position : sans ce recul, il pointerait
+                // sur le SoundFont suivant et la liste ne le suivrait pas.
+                settings.active_soundfont -= 1;
+            } else if settings.active_soundfont >= settings.soundfonts.len() {
                 settings.active_soundfont = settings.soundfonts.len() - 1;
             }
             settings.soundfont = settings.soundfonts[settings.active_soundfont].clone();
         }
         let _ = self.as_mut().rust_mut().rebuild_engine();
-        let sf = self.rust().settings.soundfont.clone();
-        self.as_mut().set_instruments_json(QString::from(&instruments_json_for(&sf)));
+        let active_index = self.rust().settings.active_soundfont as i32;
+        self.as_mut().set_active_soundfont(active_index);
+        self.as_mut().refresh_instruments_for_active();
         self.as_mut().persist();
         self.as_mut().refresh_devices();
     }
@@ -1064,8 +1125,7 @@ impl qobject::MidiController {
             }
             // La liste d'instruments est réémise pour que l'interface se
             // mette à jour quand le SoundFont change.
-            let sf = self.rust().settings.soundfont.clone();
-            self.as_mut().set_instruments_json(QString::from(&instruments_json_for(&sf)));
+            self.as_mut().refresh_instruments_for_active();
             self.as_mut().persist();
         }
     }

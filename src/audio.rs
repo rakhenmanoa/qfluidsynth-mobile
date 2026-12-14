@@ -454,6 +454,22 @@ pub fn validate_soundfont(path: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// Décode un nom de preset sf2 en CP1252 (l'encodage historique du format)
+/// vers l'UTF-8 : au-delà de l'ASCII, seul l'intervalle 0x80–0x9F diffère du
+/// Latin-1. Sans cela, « Flûte 8' » s'afficherait « Fl�te 8' ».
+fn decode_cp1252(bytes: &[u8]) -> String {
+    const CP1252_80_9F: [char; 32] = [
+        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}',
+        '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
+        '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    ];
+    bytes.iter().map(|&b| {
+        if (0x80..=0x9F).contains(&b) { CP1252_80_9F[(b - 0x80) as usize] } else { b as char }
+    }).collect()
+}
+
 /// Énumère les presets (instruments) d'un SoundFont, pour peupler la liste
 /// de l'interface. Ne sont retenus que ceux du banc 0 (instruments mélodiques).
 pub fn list_soundfont_presets(path: &str) -> Vec<(String, u8)> {
@@ -490,9 +506,15 @@ pub fn list_soundfont_presets(path: &str) -> Vec<(String, u8)> {
                     let name = if name_ptr.is_null() {
                         format!("Programme {num}")
                     } else {
-                        std::ffi::CStr::from_ptr(name_ptr)
-                            .to_string_lossy()
-                            .into_owned()
+                        // Les noms sf2 sont en CP1252, pas en UTF-8 :
+                        // from_utf8_lossy du nom « Flûte 8' » donnerait
+                        // « Fl�te 8' ». On tente d'abord l'UTF-8 (les sons
+                        // récents y sont), puis le CP1252 en repli.
+                        let bytes = std::ffi::CStr::from_ptr(name_ptr).to_bytes();
+                        match std::str::from_utf8(bytes) {
+                            Ok(text) => text.trim().to_string(),
+                            Err(_) => decode_cp1252(bytes).trim().to_string(),
+                        }
                     };
                     out.push((name, num as u8));
                 }
@@ -1852,6 +1874,33 @@ mod fx_tests {
             assert_eq!(fluid_synth_get_chorus_type(s), 1);
             assert_eq!(fluid_synth_get_polyphony(s), 32);
         }
+    }
+
+    /// Les noms sf2 anciens sont en CP1252 : « Flûte 8' » ne doit pas
+    /// s'afficher avec un caractère de remplacement.
+    #[test]
+    fn cp1252_preset_names_decode() {
+        assert_eq!(decode_cp1252(b"Fl\xFBte 8'"), "Flûte 8'");
+        assert_eq!(decode_cp1252(b"Principal 2'"), "Principal 2'");
+        assert_eq!(decode_cp1252(&[0x93, b'a', 0x94]), "\u{201C}a\u{201D}");
+    }
+
+    /// La liste ne contient que les presets banc 0 du fichier demandé :
+    /// pour le SoundFont de test, les programmes sont triés, uniques et
+    /// dans 0..=127 — aucun instrument d'un autre fichier ne s'y invite.
+    #[test]
+    fn presets_come_from_the_requested_soundfont_only() {
+        let Some(sf) = test_soundfont() else { return };
+        let _guard = AUDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let presets = list_soundfont_presets(&sf);
+        assert!(!presets.is_empty(), "le SoundFont de test doit avoir des presets banc 0");
+        let programs: Vec<u8> = presets.iter().map(|(_, p)| *p).collect();
+        let mut sorted = programs.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(programs, sorted, "programmes triés et uniques");
+        assert!(programs.iter().all(|p| *p <= 127));
+        assert!(presets.iter().all(|(name, _)| !name.trim().is_empty()));
     }
 
 }
