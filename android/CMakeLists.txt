@@ -41,18 +41,20 @@ add_custom_command(
     VERBATIM
 )
 
-qt_add_executable(qfluidsynth_mobile "${CMAKE_SOURCE_DIR}/../android_main.cpp")
 # Le QML vit côté Rust (cxx-qt-build compile qml/Main.qml dans la bibliothèque
-# liée plus bas) : CMake ne le voit pas dans ses sources. Sans ce chemin de scan
-# supplémentaire, le déploiement Android (androiddeployqt, lancé dans le
-# répertoire de cette cible, android/) ne trouve aucun QML et ne déploie pas les
-# plugins d'import QtQuick.Layouts / QtQuick.Dialogs / QtQuick.Controls.Basic
-# utilisés par Main.qml — le chargement QML échoue au lancement sur Android
-# (sortie propre code 1, aucun message dans logcat). On désigne donc la racine
-# du dépôt, qui contient qml/. Voir QT_QML_IMPORT_SCANNER_EXTRA_ROOT_PATHS dans
-# Qt6AndroidQmlMacros.cmake (_qt_internal_generate_android_qml_deployment_settings).
-set_target_properties(qfluidsynth_mobile PROPERTIES
-    QT_QML_IMPORT_SCANNER_EXTRA_ROOT_PATHS "${CMAKE_SOURCE_DIR}/..")
+# liée plus bas) : CMake ne le voit pas dans ses sources, donc le scan
+# d'imports au déploiement (qmlimportscanner, via androiddeployqt) ne trouve
+# aucun QML de la cible et ne déploie pas les plugins d'import
+# QtQuick.Layouts / QtQuick.Dialogs / QtQuick.Controls.Basic utilisés par
+# Main.qml. Au lancement, QQmlApplicationEngine échoue alors (« module … is
+# not installed ») et l'application sort proprement en code 1. Remède
+# documenté par Qt (androiddeployqt) : donner au scanner les imports
+# référencés à l'exécution. On attache donc le vrai Main.qml à la cible — il
+# n'est pas recompilé ici (HEADER_FILE_ONLY, seule la bibliothèque Rust le
+# compile) — pour que le scan le voie et déploie ses plugins.
+qt_add_executable(qfluidsynth_mobile "${CMAKE_SOURCE_DIR}/../android_main.cpp")
+target_sources(qfluidsynth_mobile PRIVATE "${CMAKE_SOURCE_DIR}/../qml/Main.qml")
+set_source_files_properties("${CMAKE_SOURCE_DIR}/../qml/Main.qml" PROPERTIES HEADER_FILE_ONLY ON)
 add_custom_target(qfluidsynth_rust DEPENDS "${RUST_LIB}")
 add_dependencies(qfluidsynth_mobile qfluidsynth_rust)
 
