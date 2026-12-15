@@ -1,6 +1,6 @@
 [package]
 name = "qfluidsynth-mobile"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Contrôleur de clavier MIDI USB : FluidSynth reçoit les notes du clavier et les synthétise via un SoundFont (Linux et Android)"
 
