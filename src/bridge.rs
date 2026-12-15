@@ -20,6 +20,7 @@ pub mod qobject {
         #[qproperty(QString, output_device)]
         #[qproperty(f32, gain)]
         #[qproperty(bool, local_control)]
+        #[qproperty(bool, auto_reconnect)]
         #[qproperty(i32, active_soundfont)]
         #[qproperty(QString, midi_input)]
         #[qproperty(bool, midi_connected)]
@@ -97,6 +98,9 @@ pub mod qobject {
 
         #[qinvokable]
         fn apply_local_control(self: Pin<&mut MidiController>, enabled: bool);
+
+        #[qinvokable]
+        fn apply_auto_reconnect(self: Pin<&mut MidiController>, enabled: bool);
 
         #[qinvokable]
         fn apply_fx_options(self: Pin<&mut MidiController>);
@@ -402,6 +406,7 @@ pub struct MidiControllerRust {
     output_device: QString,
     gain: f32,
     local_control: bool,
+    auto_reconnect: bool,
     active_soundfont: i32,
     midi_input: QString,
     /// Vrai tant que le fil de lecture MIDI tourne : pilote le grisement
@@ -515,6 +520,7 @@ impl Default for MidiControllerRust {
             output_device: QString::from(&config.settings.output_device),
             gain: config.settings.gain,
             local_control: config.settings.local_control,
+            auto_reconnect: config.settings.auto_reconnect,
             active_soundfont: i32::try_from(config.settings.active_soundfont).unwrap_or(i32::MAX),
             midi_input: QString::from(&config.settings.midi_input),
             midi_connected: false,
@@ -705,21 +711,26 @@ impl qobject::MidiController {
 
         self.as_mut().refresh_devices();
         let midi_id = self.rust().settings.midi_input.clone();
-        if !midi_id.is_empty() {
-            // apply_midi_input envoie déjà le CC122 enregistré : un seul envoi.
-            self.as_mut().apply_midi_input(&QString::from(&midi_id));
-        } else {
-            self.as_mut().set_status(QString::from(&crate::audio::describe_yamaha_port()));
+        // Aucune connexion automatique au démarrage : le clavier mémorisé
+        // reste seulement sélectionné dans la liste, l'utilisateur doit
+        // cliquer sur « Connecter » (ou activer la reconnexion automatique
+        // pour les rebranchements en cours de session).
+        if self.rust().soundfont_ok {
+            if midi_id.is_empty() {
+                self.as_mut().set_status(QString::from(&crate::audio::describe_yamaha_port()));
+            } else {
+                self.as_mut().set_status(QString::from(
+                    "Clavier sélectionné — cliquez sur Connecter pour l'utiliser.",
+                ));
+            }
             // Prépare le moteur audio pour le clavier visuel : sans cela,
             // rien ne l'ouvrait tant qu'aucun clavier MIDI n'était branché
             // et les touches à l'écran restaient muettes. Ouverture unique
             // ici (cpal::Stream n'est pas Send, impossible de le construire
             // sur un fil d'arrière-plan puis de l'installer).
-            if self.rust().soundfont_ok {
-                if let Err(err) = self.as_mut().rust_mut().ensure_audio() {
-                    self.as_mut().set_soundfont_ok(false);
-                    self.as_mut().set_status(QString::from(&err));
-                }
+            if let Err(err) = self.as_mut().rust_mut().ensure_audio() {
+                self.as_mut().set_soundfont_ok(false);
+                self.as_mut().set_status(QString::from(&err));
             }
         }
         // La liste d'instruments est réémise pour que l'interface se mette
@@ -1034,7 +1045,8 @@ impl qobject::MidiController {
     }
 
     /// Retrouve le clavier sélectionné après un rebranchement : son
-    /// identifiant ALSA change, son libellé non.
+    /// identifiant ALSA change, son libellé non. Ne fait rien si la
+    /// reconnexion automatique est désactivée.
     fn reconnect_midi_input(mut self: Pin<&mut Self>) {
         // Une déconnexion explicite ne se réarme pas toute seule au
         // rebranchement du périphérique.
@@ -1048,6 +1060,17 @@ impl qobject::MidiController {
         let inputs = crate::audio::list_midi_inputs();
         if inputs.iter().any(|(id, _)| id == &current) {
             return; // toujours branché
+        }
+        if !self.rust().settings.auto_reconnect {
+            if self.rust().midi_connected {
+                self.as_mut().rust_mut().silence_held_notes();
+                self.as_mut().rust_mut().stop_midi_thread();
+                self.as_mut().set_midi_connected(false);
+                self.as_mut().set_status(QString::from(
+                    "Clavier débranché (reconnexion automatique désactivée).",
+                ));
+            }
+            return;
         }
         let label = self.rust().settings.midi_input_label.clone();
         let found = inputs
@@ -1063,6 +1086,10 @@ impl qobject::MidiController {
             None => {
                 // Le fil de lecture mourra de lui-même (plus de port) : on
                 // reflète l'absence dès maintenant pour griser les boutons.
+                if self.rust().midi_connected {
+                    self.as_mut().rust_mut().silence_held_notes();
+                    self.as_mut().rust_mut().stop_midi_thread();
+                }
                 self.as_mut().set_midi_connected(false);
                 self.as_mut().set_status(QString::from(
                     "Clavier débranché — rebranchez-le, il sera repris automatiquement.",
@@ -1570,8 +1597,24 @@ impl qobject::MidiController {
                 "model": if info.model.is_empty() { serde_json::Value::String("Non communiqué par le clavier".to_string()) } else { serde_json::Value::String(info.model) },
                 "id": info.id_label,
                 "transport": info.transport_label,
-                "keys": if info.keys_label.is_empty() { "Non communiqué (ALSA ne le fournit pas et aucune réponse SysEx)".to_string() } else { info.keys_label },
+                "keys": if info.keys_label.is_empty() { "Non exposé par USB ni par ALSA (aucune réponse SysEx)".to_string() } else { info.keys_label },
                 "sysex": info.sysex_reply,
+                "usb": {
+                    "manufacturer": info.usb_manufacturer,
+                    "product": info.usb_product,
+                    "id": info.usb_id,
+                    "serial": info.usb_serial,
+                    "version": info.usb_version,
+                    "speed": info.usb_speed,
+                    "bus": info.usb_bus,
+                    "interfaces": info.usb_interfaces,
+                },
+                "midi_bus": {
+                    "card": info.midi_card,
+                    "rawmidi": info.midi_rawmidi,
+                    "client": info.midi_seq_client,
+                    "port": info.midi_seq_port,
+                },
                 "functions": info.functions,
             });
             let text = serde_json::to_string(&json).unwrap_or_else(|_| "{}".to_string());
@@ -1610,12 +1653,14 @@ impl qobject::MidiController {
         let active = i32_from_usize(self.rust().settings.active_soundfont);
         let midi_input = self.rust().settings.midi_input.clone();
         let local_control = self.rust().settings.local_control;
+        let auto_reconnect = self.rust().settings.auto_reconnect;
         self.as_mut().set_soundfonts_json(QString::from(&serde_json::to_string(&sfs).unwrap_or_else(|_| "[]".to_string())));
         self.as_mut().set_output_device(QString::from(&output_device));
         self.as_mut().set_gain(gain);
         self.as_mut().set_active_soundfont(active);
         self.as_mut().set_midi_input(QString::from(&midi_input));
         self.as_mut().set_local_control(local_control);
+        self.as_mut().set_auto_reconnect(auto_reconnect);
     }
 
     pub fn apply_local_control(mut self: Pin<&mut Self>, enabled: bool) {
@@ -1650,6 +1695,17 @@ impl qobject::MidiController {
         self.as_mut().rust_mut().settings.local_control = kept;
         self.as_mut().set_local_control(kept);
         self.as_mut().persist();
+    }
+
+    pub fn apply_auto_reconnect(mut self: Pin<&mut Self>, enabled: bool) {
+        self.as_mut().rust_mut().settings.auto_reconnect = enabled;
+        self.as_mut().set_auto_reconnect(enabled);
+        self.as_mut().persist();
+        self.as_mut().set_status(QString::from(&if enabled {
+            "Reconnexion automatique activée.".to_string()
+        } else {
+            "Reconnexion automatique désactivée.".to_string()
+        }));
     }
 
     pub fn apply_fx_options(mut self: Pin<&mut Self>) {

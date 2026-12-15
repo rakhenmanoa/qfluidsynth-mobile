@@ -39,6 +39,11 @@ pub struct Settings {
     pub gain: f32,
     #[serde(default = "default_local_control")]
     pub local_control: bool,
+    /// Reprend automatiquement le clavier sélectionné quand il est
+    /// rebranché. Désactivé par défaut et sans effet au démarrage :
+    /// l'application ne se connecte jamais toute seule à l'ouverture.
+    #[serde(default)]
+    pub auto_reconnect: bool,
     pub program: u8,
     /// Banque sf2 du preset courant du canal 0 (0 = mélodique GM,
     /// 9 = rythmes, 128 = batterie/effets). Défaut 0 pour les anciennes
@@ -115,6 +120,7 @@ impl Default for Settings {
             midi_input_label: String::new(),
             gain: crate::audio::DEFAULT_GAIN,
             local_control: default_local_control(),
+            auto_reconnect: false,
             program: 0,
             bank: 0,
             fx: crate::audio::SynthFxOptions::default(),

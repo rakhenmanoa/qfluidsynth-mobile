@@ -100,20 +100,19 @@ ApplicationWindow {
     readonly property string statusMessage: controller.status_text
     property bool statusVisible: statusMessage !== ""
     property real statusGauge: 1
+    property real statusShownAt: 0
     readonly property bool statusCountdown: statusVisible
 
     // `status_seq` change à chaque message, y compris quand le texte est
     // identique au précédent : la barre réapparaît et le délai repart, alors
     // que `status_text`, lui, n'émet aucune notification dans ce cas.
     function showStatus() {
+        statusTick.stop()
         root.statusVisible = root.statusMessage !== ""
-        statusGaugeAnim.stop()
-        statusTimer.stop()
         if (root.statusVisible) {
+            root.statusShownAt = Date.now()
             root.statusGauge = 1
-            statusGaugeAnim.duration = root.statusLifetime * 1000
-            statusGaugeAnim.start()
-            statusTimer.start()
+            statusTick.start()
         } else {
             root.statusGauge = 0
         }
@@ -126,28 +125,24 @@ ApplicationWindow {
         function onStatus_textChanged() { root.showStatus() }
     }
 
+    // Jauge négative pilotée par l'horloge : elle part de 100 % à
+    // l'affichage et diminue linéairement jusqu'à 0 en `statusLifetime`
+    // secondes, puis la bulle disparaît. Une minuterie plutôt qu'une
+    // NumberAnimation, qui restait bloquée à 100 % dans l'application.
     Timer {
-        id: statusTimer
-        interval: root.statusLifetime * 1000
-        repeat: false
-        onTriggered: root.statusVisible = false
-    }
-
-    // La jauge se vide en parallèle du Timer : à 0, la bulle est masquée.
-    // `from` est omis volontairement : NumberAnimation repart de la valeur
-    // courante de statusGauge. Avec un `from: 1` explicite, démarrer
-    // l'animation avant que statusGauge ne passe à 1 laissait la jauge
-    // figée à sa valeur initiale (visible en entier, jamais vidée).
-    NumberAnimation {
-        id: statusGaugeAnim
-        target: root
-        property: "statusGauge"
-        to: 0
-        duration: root.statusLifetime * 1000
-        easing.type: Easing.Linear
-        onFinished: {
-            root.statusGauge = 0
-            root.statusVisible = false
+        id: statusTick
+        interval: 50
+        repeat: true
+        onTriggered: {
+            var elapsed = (Date.now() - root.statusShownAt) / 1000
+            var remaining = 1 - elapsed / root.statusLifetime
+            if (remaining <= 0) {
+                root.statusGauge = 0
+                root.statusVisible = false
+                statusTick.stop()
+            } else {
+                root.statusGauge = remaining
+            }
         }
     }
     readonly property var playedNotes: {
@@ -650,10 +645,10 @@ ApplicationWindow {
                 spacing: 8
 
                 StatusChip {
-                    text: controller.midi_input !== ""
+                    text: controller.midi_connected
                         ? (controller.midi_input_label !== "" ? controller.midi_input_label : "Clavier connecté")
-                        : "Aucun clavier"
-                    ok: controller.midi_input !== ""
+                        : (controller.midi_input !== "" ? "Clavier déconnecté" : "Aucun clavier")
+                    ok: controller.midi_connected
                 }
 
                 StatusChip {
@@ -835,7 +830,9 @@ ApplicationWindow {
                             Text {
                                 visible: root.midiInputs.length === 0
                                 Layout.fillWidth: true
-                                text: "Branchez le clavier USB : il est repris automatiquement."
+                                text: controller.auto_reconnect
+                                    ? "Branchez le clavier USB : il est repris automatiquement."
+                                    : "Branchez le clavier USB puis cliquez sur Connecter."
                                 color: root.warning
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
@@ -875,6 +872,36 @@ ApplicationWindow {
                                         controller.request_keyboard_info()
                                         keyboardInfoPopup.open()
                                     }
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 12
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 2
+
+                                    Text {
+                                        text: "Reconnexion automatique"
+                                        color: root.text
+                                        font.pixelSize: 15
+                                        font.bold: true
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: "Reprend le clavier sélectionné s'il est débranché puis rebranché. Sans effet au démarrage : l'application ne se connecte jamais seule à l'ouverture."
+                                        color: root.muted
+                                        font.pixelSize: 12
+                                        wrapMode: Text.WordWrap
+                                    }
+                                }
+
+                                StyledSwitch {
+                                    checked: controller.auto_reconnect
+                                    onToggled: controller.apply_auto_reconnect(checked)
                                 }
                             }
 
@@ -1613,7 +1640,6 @@ ApplicationWindow {
                         height: 2
                         radius: 1
                         color: root.statusWarns ? root.warning : root.accent
-                        Behavior on width { NumberAnimation { duration: 50 } }
                     }
                 }
             }
@@ -1628,7 +1654,8 @@ ApplicationWindow {
         id: keyboardInfoPopup
 
         anchors.centerIn: parent
-        width: Math.min(root.width - 40, 400)
+        width: Math.min(root.width - 40, 420)
+        height: Math.min(root.height - 80, 760)
         modal: true
         focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
@@ -1641,13 +1668,22 @@ ApplicationWindow {
             border.color: root.border
         }
 
-        contentItem: ColumnLayout {
-            spacing: 0
+        contentItem: ScrollView {
+            id: keyboardInfoScroll
+            clip: true
+            contentWidth: availableWidth
+            contentHeight: keyboardInfoColumn.implicitHeight
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
             ColumnLayout {
-                Layout.fillWidth: true
-                Layout.margins: 18
-                spacing: 10
+                id: keyboardInfoColumn
+                width: keyboardInfoScroll.availableWidth
+                spacing: 0
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.margins: 18
+                    spacing: 10
 
                 Text {
                     Layout.fillWidth: true
@@ -1665,6 +1701,92 @@ ApplicationWindow {
                         { label: "Transport", value: root.keyboardInfo.transport || "—" },
                         { label: "Touches", value: root.keyboardInfo.keys || "—" },
                         { label: "Réponse SysEx Yamaha", value: root.keyboardInfo.sysex ? "Oui (Device Inquiry)" : "Non" }
+                    ]
+                    delegate: RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        Text {
+                            text: modelData.label
+                            color: root.muted
+                            font.pixelSize: 12
+                            Layout.preferredWidth: 130
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: modelData.value
+                            color: root.text
+                            font.pixelSize: 13
+                            wrapMode: Text.WordWrap
+                        }
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: 1
+                    color: root.border
+                }
+
+                Text {
+                    text: "Bus USB (sysfs)"
+                    color: root.text
+                    font.pixelSize: 14
+                    font.bold: true
+                }
+
+                Repeater {
+                    model: [
+                        { label: "Fabricant", value: (root.keyboardInfo.usb && root.keyboardInfo.usb.manufacturer) || "Non communiqué" },
+                        { label: "Produit", value: (root.keyboardInfo.usb && root.keyboardInfo.usb.product) || "Non communiqué" },
+                        { label: "Identifiant USB", value: (root.keyboardInfo.usb && root.keyboardInfo.usb.id) || "Non communiqué" },
+                        { label: "Numéro de série", value: (root.keyboardInfo.usb && root.keyboardInfo.usb.serial) || "Non communiqué" },
+                        { label: "Version", value: (root.keyboardInfo.usb && root.keyboardInfo.usb.version) || "Non communiqué" },
+                        { label: "Vitesse", value: (root.keyboardInfo.usb && root.keyboardInfo.usb.speed) || "Non communiqué" },
+                        { label: "Bus / port", value: (root.keyboardInfo.usb && root.keyboardInfo.usb.bus) || "Non communiqué" },
+                        { label: "Interfaces", value: (root.keyboardInfo.usb && root.keyboardInfo.usb.interfaces) || "Non communiqué" }
+                    ]
+                    delegate: RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        Text {
+                            text: modelData.label
+                            color: root.muted
+                            font.pixelSize: 12
+                            Layout.preferredWidth: 130
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: modelData.value
+                            color: root.text
+                            font.pixelSize: 13
+                            wrapMode: Text.WordWrap
+                        }
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: 1
+                    color: root.border
+                }
+
+                Text {
+                    text: "Bus MIDI (ALSA)"
+                    color: root.text
+                    font.pixelSize: 14
+                    font.bold: true
+                }
+
+                Repeater {
+                    model: [
+                        { label: "Carte ALSA", value: (root.keyboardInfo.midi_bus && root.keyboardInfo.midi_bus.card) || "Non communiqué" },
+                        { label: "RawMIDI", value: (root.keyboardInfo.midi_bus && root.keyboardInfo.midi_bus.rawmidi) || "Non communiqué" },
+                        { label: "Client séquenceur", value: (root.keyboardInfo.midi_bus && root.keyboardInfo.midi_bus.client) || "Non communiqué" },
+                        { label: "Port séquenceur", value: (root.keyboardInfo.midi_bus && root.keyboardInfo.midi_bus.port) || "Non communiqué" }
                     ]
                     delegate: RowLayout {
                         Layout.fillWidth: true
@@ -1717,6 +1839,7 @@ ApplicationWindow {
                     primary: true
                     onClicked: keyboardInfoPopup.close()
                 }
+            }
             }
         }
     }

@@ -2076,6 +2076,331 @@ pub struct KeyboardInfo {
     pub keys_label: String,
     pub functions: Vec<String>,
     pub sysex_reply: bool,
+    // Informations exposées par le périphérique USB (sysfs) : identité,
+    // version, vitesse, bus et interfaces.
+    pub usb_manufacturer: String,
+    pub usb_product: String,
+    pub usb_id: String,
+    pub usb_serial: String,
+    pub usb_version: String,
+    pub usb_speed: String,
+    pub usb_bus: String,
+    pub usb_interfaces: String,
+    // Informations exposées par le bus MIDI ALSA (carte, RawMIDI,
+    // séquenceur et capacités du port).
+    pub midi_card: String,
+    pub midi_rawmidi: String,
+    pub midi_seq_client: String,
+    pub midi_seq_port: String,
+}
+
+fn read_sysfs(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
+fn compact_name(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn names_overlap(a: &str, b: &str) -> bool {
+    a.len() >= 4 && b.len() >= 4 && (a.contains(b) || b.contains(a))
+}
+
+fn parse_raw_card(port_id: &str) -> Option<u32> {
+    let hw = port_id.strip_prefix("raw:").unwrap_or(port_id);
+    let hw = hw.strip_prefix("hw:").unwrap_or(hw);
+    hw.split(',').next()?.parse().ok()
+}
+
+fn parse_seq_port(port_id: &str) -> Option<(i32, i32)> {
+    let parts: Vec<&str> = port_id.split(':').collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    Some((parts[0].parse().ok()?, parts[1].parse().ok()?))
+}
+
+fn seq_client_name_for(port_id: &str) -> Option<String> {
+    let (client_id, _) = parse_seq_port(port_id)?;
+    let seq = alsa::seq::Seq::open(None, None, true).ok()?;
+    let _ = seq.set_client_name(c"qfluidsynth-mobile info");
+    for client in alsa::seq::ClientIter::new(&seq) {
+        if client.get_client() == client_id {
+            return client.get_name().ok().map(|s| s.to_string());
+        }
+    }
+    None
+}
+
+/// Détaille un port du séquenceur ALSA : client, port et capacités.
+fn seq_port_details(port_id: &str) -> (String, String) {
+    let Some((client_id, port_number)) = parse_seq_port(port_id) else {
+        return (String::new(), String::new());
+    };
+    let Ok(seq) = alsa::seq::Seq::open(None, None, true) else {
+        return (String::new(), String::new());
+    };
+    let _ = seq.set_client_name(c"qfluidsynth-mobile info");
+    let mut client_name = String::new();
+    for client in alsa::seq::ClientIter::new(&seq) {
+        if client.get_client() == client_id {
+            client_name = client.get_name().ok().map(|s| s.to_string()).unwrap_or_default();
+            break;
+        }
+    }
+    let mut port_name = String::new();
+    let mut caps: Vec<&str> = Vec::new();
+    for port in alsa::seq::PortIter::new(&seq, client_id) {
+        if port.get_port() != port_number {
+            continue;
+        }
+        port_name = port.get_name().ok().map(|s| s.to_string()).unwrap_or_default();
+        let capability = port.get_capability();
+        if capability.contains(alsa::seq::PortCap::READ) {
+            caps.push("lecture");
+        }
+        if capability.contains(alsa::seq::PortCap::WRITE) {
+            caps.push("écriture");
+        }
+        if capability.contains(alsa::seq::PortCap::SUBS_READ) {
+            caps.push("abonnement lecture");
+        }
+        if capability.contains(alsa::seq::PortCap::SUBS_WRITE) {
+            caps.push("abonnement écriture");
+        }
+        break;
+    }
+    let client = if client_name.is_empty() {
+        format!("client {client_id}")
+    } else {
+        format!("client {client_id} — {client_name}")
+    };
+    let mut port = if port_name.is_empty() {
+        format!("port {port_number}")
+    } else {
+        format!("port {port_number} — {port_name}")
+    };
+    if !caps.is_empty() {
+        port = format!("{port} ({})", caps.join(", "));
+    }
+    (client, port)
+}
+
+fn card_longname(card: u32) -> Option<String> {
+    let ctl = alsa::ctl::Ctl::new(&format!("hw:{card}"), false).ok()?;
+    let info = ctl.card_info().ok()?;
+    info.get_longname()
+        .or_else(|_| info.get_name())
+        .ok()
+        .map(|s| s.to_string())
+}
+
+/// Retrouve la carte ALSA associée à un port RawMIDI ou séquenceur, en
+/// comparant son nom à celui du client ALSA (insensible à la casse et à la
+/// ponctuation).
+fn card_index_for_port(port_id: &str, alias: &str) -> Option<u32> {
+    if port_id.starts_with("raw:") {
+        return parse_raw_card(port_id);
+    }
+    let client_name = seq_client_name_for(port_id).unwrap_or_default();
+    let needle_client = compact_name(&client_name);
+    let needle_alias = compact_name(alias);
+    for card in 0..32u32 {
+        let Some(longname) = card_longname(card) else {
+            continue;
+        };
+        let hay = compact_name(&longname);
+        if names_overlap(&hay, &needle_client) || names_overlap(&hay, &needle_alias) {
+            return Some(card);
+        }
+    }
+    None
+}
+
+/// Remonte du nœud ALSA d'une carte USB jusqu'au périphérique USB parent
+/// dans sysfs (le dossier qui porte idVendor/idProduct).
+fn sysfs_usb_device_for_card(card: u32) -> Option<std::path::PathBuf> {
+    let device = std::fs::canonicalize(format!("/sys/class/sound/card{card}/device")).ok()?;
+    let mut current = Some(device.as_path());
+    while let Some(path) = current {
+        if path.join("idVendor").is_file() && path.join("idProduct").is_file() {
+            return Some(path.to_path_buf());
+        }
+        current = path.parent();
+    }
+    None
+}
+
+fn usb_device_by_name(alias: &str) -> Option<std::path::PathBuf> {
+    let needle = compact_name(alias);
+    if needle.len() < 4 {
+        return None;
+    }
+    let mut devices: Vec<std::path::PathBuf> = std::fs::read_dir("/sys/bus/usb/devices")
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.join("idVendor").is_file() && path.join("idProduct").is_file())
+        .collect();
+    devices.sort();
+    for device in devices {
+        let manufacturer = read_sysfs(&device.join("manufacturer")).unwrap_or_default();
+        let product = read_sysfs(&device.join("product")).unwrap_or_default();
+        let hay = compact_name(&format!("{manufacturer} {product}"));
+        if names_overlap(&hay, &needle) {
+            return Some(device);
+        }
+    }
+    None
+}
+
+fn usb_speed_label(raw: &str) -> String {
+    match raw {
+        "1.5" => "1,5 Mbit/s (basse vitesse)".to_string(),
+        "12" => "12 Mbit/s (pleine vitesse)".to_string(),
+        "480" => "480 Mbit/s (haute vitesse)".to_string(),
+        "5000" => "5 Gbit/s (SuperSpeed)".to_string(),
+        "10000" => "10 Gbit/s (SuperSpeed+)".to_string(),
+        _ => format!("{raw} Mbit/s"),
+    }
+}
+
+fn usb_class_label(class: &str, subclass: &str) -> String {
+    let class = u8::from_str_radix(class.trim_start_matches("0x"), 16).unwrap_or(0);
+    let subclass = u8::from_str_radix(subclass.trim_start_matches("0x"), 16).unwrap_or(0);
+    match (class, subclass) {
+        (1, 1) => "Audio (contrôle)".to_string(),
+        (1, 2) => "Audio (flux)".to_string(),
+        (1, 3) => "Audio (MIDI)".to_string(),
+        (1, _) => "Audio".to_string(),
+        (2, _) => "Communications (CDC)".to_string(),
+        (3, _) => "HID".to_string(),
+        (9, _) => "Hub".to_string(),
+        (0xff, _) => "Propriétaire".to_string(),
+        _ => format!("Classe USB 0x{class:02X}"),
+    }
+}
+
+fn usb_interfaces_summary(usb_device: &std::path::Path) -> String {
+    let Some(name) = usb_device.file_name().and_then(|name| name.to_str()) else {
+        return String::new();
+    };
+    let prefix = format!("{name}:");
+    let mut labels: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") {
+        for entry in entries.flatten() {
+            let entry_name = entry.file_name().to_string_lossy().to_string();
+            if !entry_name.starts_with(&prefix) {
+                continue;
+            }
+            let path = entry.path();
+            let class = read_sysfs(&path.join("bInterfaceClass")).unwrap_or_default();
+            let subclass = read_sysfs(&path.join("bInterfaceSubClass")).unwrap_or_default();
+            if class.is_empty() {
+                continue;
+            }
+            let number = read_sysfs(&path.join("bInterfaceNumber")).unwrap_or_default();
+            let number = u8::from_str_radix(number.trim_start_matches("0x"), 16)
+                .map(|value| format!("if.{value} "))
+                .unwrap_or_default();
+            let label = format!("{number}{}", usb_class_label(&class, &subclass));
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+    }
+    labels.sort();
+    labels.join(", ")
+}
+
+fn fill_usb_info(info: &mut KeyboardInfo, usb_device: &std::path::Path) {
+    let vendor_id = read_sysfs(&usb_device.join("idVendor")).map(|v| v.to_ascii_uppercase());
+    let product_id = read_sysfs(&usb_device.join("idProduct")).map(|v| v.to_ascii_uppercase());
+    if let (Some(vendor_id), Some(product_id)) = (vendor_id, product_id) {
+        info.usb_id = format!("{vendor_id}:{product_id}");
+    }
+    info.usb_manufacturer = read_sysfs(&usb_device.join("manufacturer")).unwrap_or_default();
+    info.usb_product = read_sysfs(&usb_device.join("product")).unwrap_or_default();
+    info.usb_serial = read_sysfs(&usb_device.join("serial")).unwrap_or_default();
+    let spec = read_sysfs(&usb_device.join("version")).unwrap_or_default();
+    let release = read_sysfs(&usb_device.join("bcdDevice"))
+        .map(|raw| {
+            u16::from_str_radix(raw.trim_start_matches("0x"), 16)
+                .map(|value| format!("{}.{:02}", value >> 8, value & 0xFF))
+                .unwrap_or(raw)
+        })
+        .unwrap_or_default();
+    let mut version_parts: Vec<String> = Vec::new();
+    if !spec.is_empty() {
+        version_parts.push(format!("USB {spec}"));
+    }
+    if !release.is_empty() {
+        version_parts.push(format!("révision {release}"));
+    }
+    info.usb_version = version_parts.join(", ");
+    if let Some(speed) = read_sysfs(&usb_device.join("speed")) {
+        info.usb_speed = usb_speed_label(&speed);
+    }
+    let bus = read_sysfs(&usb_device.join("busnum"));
+    let devnum = read_sysfs(&usb_device.join("devnum"));
+    let port = usb_device
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.to_string());
+    info.usb_bus = match (bus, devnum, port) {
+        (Some(bus), Some(devnum), Some(port)) => {
+            format!("bus {bus}, périphérique {devnum}, port {port}")
+        }
+        (Some(bus), Some(devnum), None) => format!("bus {bus}, périphérique {devnum}"),
+        _ => String::new(),
+    };
+    info.usb_interfaces = usb_interfaces_summary(usb_device);
+}
+
+fn fill_midi_bus_info(info: &mut KeyboardInfo, port_id: &str, card: Option<u32>) {
+    if let Some(card) = card {
+        if let Some(longname) = card_longname(card) {
+            info.midi_card = format!("Carte ALSA {card} — {longname}");
+        }
+    }
+    let raw_hw = if port_id.starts_with("raw:") {
+        let hw = port_id.strip_prefix("raw:").unwrap_or(port_id);
+        Some(hw.strip_prefix("hw:").unwrap_or(hw).to_string())
+    } else {
+        card.and_then(|card| {
+            list_rawmidi_ports()
+                .into_iter()
+                .find(|(hw, _)| hw.starts_with(&format!("{card},")))
+                .map(|(hw, _)| hw)
+        })
+    };
+    if let Some(hw) = raw_hw {
+        let mut parts = hw.split(',');
+        let card_number = parts.next().unwrap_or("");
+        let device_number = parts.next().unwrap_or("0");
+        let path = format!("/dev/snd/midiC{card_number}D{device_number}");
+        info.midi_rawmidi = if std::path::Path::new(&path).exists() {
+            format!("hw:{hw} ({path})")
+        } else {
+            format!("hw:{hw}")
+        };
+    }
+    let seq_id = if port_id.starts_with("raw:") {
+        seq_port_for_raw(port_id)
+    } else {
+        Some(port_id.to_string())
+    };
+    if let Some(seq_id) = seq_id {
+        let (client, port) = seq_port_details(&seq_id);
+        info.midi_seq_client = client;
+        info.midi_seq_port = port;
+    }
 }
 
 
@@ -2150,8 +2475,19 @@ pub fn keyboard_info(port_id: &str) -> KeyboardInfo {
     if info.name.is_empty() {
         info.name = "Clavier MIDI".to_string();
     }
+    // Informations matérielles exposées par USB (sysfs) et par le bus MIDI
+    // ALSA : carte, RawMIDI, client/port séquenceur et capacités.
+    let card = card_index_for_port(port_id, &info.name);
+    let usb_device = card
+        .and_then(sysfs_usb_device_for_card)
+        .or_else(|| usb_device_by_name(&info.name));
+    if let Some(usb_device) = &usb_device {
+        fill_usb_info(&mut info, usb_device);
+        info.transport_label = "USB (ALSA sequencer / RawMIDI)".to_string();
+    }
+    fill_midi_bus_info(&mut info, port_id, card);
     // Modèle déduit du nom ALSA quand il porte une référence Yamaha lisible.
-    if info.name.to_lowercase().contains("yamaha") {
+    if info.transport_label.is_empty() && info.name.to_lowercase().contains("yamaha") {
         info.transport_label = "USB (ALSA sequencer / RawMIDI)".to_string();
     }
     // Réponse SysEx Yamaha : Device Inquiry vers le port sequencer du
@@ -2192,7 +2528,7 @@ pub fn keyboard_info(port_id: &str) -> KeyboardInfo {
         "Pédale de sustain CC64 (notes soutenues tant qu'elle est enfoncée)".to_string(),
         "Local control CC122 On/Off (son direct du clavier)".to_string(),
         "Réinitialisation des contrôleurs CC121 et coupure totale CC123".to_string(),
-        "Reprise automatique après rebranchement USB".to_string(),
+        "Reprise après rebranchement USB (si « Reconnexion automatique » est activée)".to_string(),
     ];
     info
 }
