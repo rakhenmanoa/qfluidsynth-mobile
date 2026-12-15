@@ -93,32 +93,29 @@ ApplicationWindow {
     // pastille en ambre plutôt qu'en teal.
     readonly property bool statusWarns: /✗|non détecté|impossible|échou|perdu|muet/.test(controller.status_text)
     // Le statut est une information fugace : il s'efface après quelques
-    // secondes pour rendre la place aux cartes. Un message d'alerte, lui,
-    // reste affiché tant qu'il décrit un problème.
+    // secondes pour rendre la place aux cartes. La jauge négative de la
+    // bulle commence à 100 % et se vide linéairement jusqu'à 0 ; à 0, la
+    // bulle disparaît. Vaut pour tous les messages, avertissements compris.
     readonly property int statusLifetime: 6
     readonly property string statusMessage: controller.status_text
     property bool statusVisible: statusMessage !== ""
-    // Jauge négative façon notification KDE : la bulle se vide au fil du
-    // compte à rebours, et quand la jauge atteint 0 la bulle disparaît.
-    // Un statut d'alerte ne se vide pas (pas de compte à rebours).
     property real statusGauge: 1
-    readonly property bool statusCountdown: statusVisible && !statusWarns
+    readonly property bool statusCountdown: statusVisible
 
-    // start()/stop() à la main : restart() démarre le compte à rebours même
-    // quand un avertissement doit rester affiché, ce qui effaçait l'alerte.
     // `status_seq` change à chaque message, y compris quand le texte est
     // identique au précédent : la barre réapparaît et le délai repart, alors
     // que `status_text`, lui, n'émet aucune notification dans ce cas.
     function showStatus() {
         root.statusVisible = root.statusMessage !== ""
-        statusTimer.stop()
         statusGaugeAnim.stop()
-        if (root.statusVisible && !root.statusWarns) {
+        statusTimer.stop()
+        if (root.statusVisible) {
             root.statusGauge = 1
+            statusGaugeAnim.duration = root.statusLifetime * 1000
             statusGaugeAnim.start()
             statusTimer.start()
         } else {
-            root.statusGauge = root.statusVisible ? 1 : 0
+            root.statusGauge = 0
         }
     }
 
@@ -137,14 +134,21 @@ ApplicationWindow {
     }
 
     // La jauge se vide en parallèle du Timer : à 0, la bulle est masquée.
+    // `from` est omis volontairement : NumberAnimation repart de la valeur
+    // courante de statusGauge. Avec un `from: 1` explicite, démarrer
+    // l'animation avant que statusGauge ne passe à 1 laissait la jauge
+    // figée à sa valeur initiale (visible en entier, jamais vidée).
     NumberAnimation {
         id: statusGaugeAnim
         target: root
         property: "statusGauge"
-        from: 1
         to: 0
         duration: root.statusLifetime * 1000
         easing.type: Easing.Linear
+        onFinished: {
+            root.statusGauge = 0
+            root.statusVisible = false
+        }
     }
     readonly property var playedNotes: {
         try { var p = JSON.parse(controller.notes_json || "[]"); return p instanceof Array ? p : [] } catch (e) { return [] }
@@ -225,6 +229,10 @@ ApplicationWindow {
     }
 
     Component.onCompleted: {
+        // Le statut initial (ex. clavier non détecté) doit aussi se vider
+        // dès l'ouverture : showStatus() est ensuite relancé à chaque
+        // changement de statut.
+        root.showStatus()
         controller.start()
     }
 

@@ -710,6 +710,17 @@ impl qobject::MidiController {
             self.as_mut().apply_midi_input(&QString::from(&midi_id));
         } else {
             self.as_mut().set_status(QString::from(&crate::audio::describe_yamaha_port()));
+            // Prépare le moteur audio pour le clavier visuel : sans cela,
+            // rien ne l'ouvrait tant qu'aucun clavier MIDI n'était branché
+            // et les touches à l'écran restaient muettes. Ouverture unique
+            // ici (cpal::Stream n'est pas Send, impossible de le construire
+            // sur un fil d'arrière-plan puis de l'installer).
+            if self.rust().soundfont_ok {
+                if let Err(err) = self.as_mut().rust_mut().ensure_audio() {
+                    self.as_mut().set_soundfont_ok(false);
+                    self.as_mut().set_status(QString::from(&err));
+                }
+            }
         }
         // La liste d'instruments est réémise pour que l'interface se mette
         // à jour maintenant que l'audio est disponible.
@@ -735,11 +746,24 @@ impl qobject::MidiController {
         // moteur FluidSynth entier), puis publication via la file Qt.
         use cxx_qt::Threading as _;
         let qt_thread = self.qt_thread();
+        let path_for_queue = path.clone();
         std::thread::spawn(move || {
             let presets = crate::audio::list_soundfont_presets(&path);
             let _ = qt_thread.queue(move |mut q| {
-                q.as_mut().rust_mut().presets_cache = Some((path.clone(), presets.clone()));
+                // Ignore un résultat devenu périmé si le SoundFont actif a
+                // changé pendant l'énumération (sinon sa liste écraserait
+                // celle du SoundFont choisi entre-temps).
+                let still_active =
+                    active_soundfont_path(&q.as_mut().rust().settings) == path_for_queue;
+                if !still_active {
+                    return;
+                }
+                q.as_mut().rust_mut().presets_cache =
+                    Some((path_for_queue.clone(), presets.clone()));
                 q.as_mut().apply_presets(presets);
+                // Le preset a pu être ramené dans les bornes du nouveau
+                // SoundFont : on persiste la valeur corrigée.
+                q.as_mut().persist();
             });
         });
     }
@@ -820,17 +844,16 @@ impl qobject::MidiController {
     /// Note enfoncée depuis le clavier visuel : elle emprunte le même chemin
     /// que le clavier physique (canal 0 du moteur) et s'allume aussitôt,
     /// même si la sortie audio doit d'abord être ouverte.
-    pub fn play_note(self: Pin<&mut Self>, note: i32, velocity: i32) {
+    pub fn play_note(mut self: Pin<&mut Self>, note: i32, velocity: i32) {
         let note = note.clamp(0, 127) as u8;
         let velocity = velocity.clamp(1, 127) as u8;
-        // Jamais d'ouverture de périphérique depuis le fil Qt : si le moteur
-        // n'est pas encore ouvert, la note sonore est perdue plutôt que de
-        // geler l'interface le temps de l'ouverture — le visuel s'allume
-        // dans tous les cas et le prochain appui jouera.
+        // Le moteur est ouvert au démarrage (ou par un réglage) : jamais
+        // d'ouverture de périphérique bloquante sur un appui de touche.
         if let Some(audio) = self.rust().audio.as_ref() {
             audio.midi_note_on(0, note, velocity);
         }
-        self.rust().notes.press(note);
+        self.as_mut().rust().notes.press(note);
+        self.as_mut().refresh_notes();
     }
 
     /// Note relâchée depuis le clavier visuel : la touche s'éteint même si le
@@ -1266,16 +1289,20 @@ impl qobject::MidiController {
         }
         self.as_mut().set_soundfont_path(QString::from(&cleaned));
         self.as_mut().set_soundfont_ok(true);
-        if let Err(err) = self.as_mut().rust_mut().rebuild_engine() {
-            self.as_mut().set_soundfont_ok(false);
-            self.as_mut().set_status(QString::from(&format!("SoundFont ajouté mais moteur audio en échec : {err}")));
-            return;
-        }
+        // Même si le moteur échoue, le SoundFont reste ajouté à la liste :
+        // il faut donc toujours publier la liste, persister et rafraîchir
+        // l'interface, puis signaler l'échec moteur dans le statut.
+        let engine_error = self.as_mut().rust_mut().rebuild_engine().err();
         // La liste ne contient que les presets du SoundFont nouvellement actif.
         self.as_mut().refresh_instruments_for_active();
         self.as_mut().persist();
         self.as_mut().refresh_devices();
-        self.as_mut().set_status(QString::from(&format!("SoundFont ajouté : {cleaned}")));
+        if let Some(err) = engine_error {
+            self.as_mut().set_soundfont_ok(false);
+            self.as_mut().set_status(QString::from(&format!("SoundFont ajouté mais moteur audio en échec : {err}")));
+        } else {
+            self.as_mut().set_status(QString::from(&format!("SoundFont ajouté : {cleaned}")));
+        }
     }
 
     pub fn remove_soundfont(mut self: Pin<&mut Self>, index: i32) {
@@ -1294,15 +1321,17 @@ impl qobject::MidiController {
             }
             settings.soundfont = settings.soundfonts[settings.active_soundfont].clone();
         }
-        if let Err(err) = self.as_mut().rust_mut().rebuild_engine() {
-            self.as_mut().set_status(QString::from(&format!("SoundFont retiré mais moteur audio en échec : {err}")));
-            return;
-        }
+        // Le retrait de la liste est déjà effectif : publier la liste, le
+        // SoundFont actif et la config même si le moteur audio échoue.
+        let engine_error = self.as_mut().rust_mut().rebuild_engine().err();
         let active_index = i32_from_usize(self.rust().settings.active_soundfont);
         self.as_mut().set_active_soundfont(active_index);
         self.as_mut().refresh_instruments_for_active();
         self.as_mut().persist();
         self.as_mut().refresh_devices();
+        if let Some(err) = engine_error {
+            self.as_mut().set_status(QString::from(&format!("SoundFont retiré mais moteur audio en échec : {err}")));
+        }
     }
 
     pub fn apply_active_soundfont(mut self: Pin<&mut Self>, index: i32) {
@@ -1433,7 +1462,11 @@ impl qobject::MidiController {
                         // Drain complet : on épuise le tampon avant de repoll.
                         loop {
                             if stop_clone.load(Ordering::Relaxed) { break; }
-                            match input.event_input_pending(false) {
+                            // fetch_sequencer = true : avec false, ALSA ne
+                            // lit que son tampon local (vide), n'aspire rien
+                            // du séquenceur et la boucle ne traite aucun
+                            // évènement tout en tournant à vide.
+                            match input.event_input_pending(true) {
                                 Ok(n) if n > 0 => {}
                                 _ => break,
                             }

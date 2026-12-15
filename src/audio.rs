@@ -1426,7 +1426,11 @@ impl SynthAudio {
                             right.fill(0);
                         }
                         for (index, frame) in data.chunks_exact_mut(channels).enumerate() {
-                            let (lv, rv) = ($convert(left[index], right[index]), $convert(right[index], left[index]));
+                            // Conversion par canal : le mélange gauche+droite
+                            // n'a rien à faire ici, sinon les deux canaux
+                            // reçoivent la même moyenne (mono déguisé).
+                            let lv = $convert(left[index]);
+                            let rv = $convert(right[index]);
                             // Stéréo conservée sur les 2 premiers canaux,
                             // mono répété ensuite seulement si le
                             // périphérique a plus de 2 canaux (E19).
@@ -1446,12 +1450,9 @@ impl SynthAudio {
         }
 
         let stream = match sample_format {
-            SampleFormat::F32 => build!(f32, |l: i16, r: i16| (l as f32 + r as f32) * 0.5 / i16::MAX as f32),
-            SampleFormat::I16 => build!(i16, |l: i16, r: i16| ((l as i32 + r as i32) / 2) as i16),
-            SampleFormat::U16 => build!(u16, |l: i16, r: i16| {
-                let mixed = (l as i32 + r as i32) / 2;
-                (mixed + i16::MAX as i32) as u16
-            }),
+            SampleFormat::F32 => build!(f32, |v: i16| v as f32 / i16::MAX as f32),
+            SampleFormat::I16 => build!(i16, |v: i16| v),
+            SampleFormat::U16 => build!(u16, |v: i16| (v as i32 + 32768) as u16),
             _ => unreachable!("format vérifié plus haut"),
         }
         .map_err(|e| format!("Impossible d'ouvrir la sortie audio: {e}"))?;
