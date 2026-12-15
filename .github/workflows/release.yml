@@ -135,6 +135,27 @@ jobs:
           echo "FLUIDSYNTH_ANDROID_PREFIX=/opt/vcpkg/installed/arm64-android" >> "$GITHUB_ENV"
           echo "VCPKG_ROOT=/opt/vcpkg" >> "$GITHUB_ENV"
 
+      - name: Miroir Maven Central (évite les 429 de repo.maven.apache.org)
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/maven-mirror.gradle" <<'GRADLE'
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+          def rewrite = { repositories ->
+              repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def url = repo.url.toString()
+                      if (url.startsWith("https://repo.maven.apache.org/maven2") || url.startsWith("https://repo1.maven.org/maven2")) {
+                          repo.url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+                      }
+                  }
+              }
+          }
+          allprojects {
+              buildscript { rewrite(repositories) }
+              rewrite(repositories)
+          }
+          GRADLE
+
       - name: Compiler l'APK (Qt CMake + Rust NDK)
         run: |
           set -euo pipefail
