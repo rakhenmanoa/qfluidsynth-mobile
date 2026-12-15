@@ -361,38 +361,10 @@ jobs:
           emulator-boot-timeout: 900
           emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           script: |
-            # L'action exécute ce script via /bin/sh (dash) : pas de pipefail.
+            # L'action exécute ce script ligne par ligne via /bin/sh :
+            # pas de blocs if/for multi-lignes ni de pipefail, une seule ligne.
             set -eu
-            APK=$(find build-android-x86_64 -path '*/outputs/apk/release/*.apk' | sort | head -n 1)
-            if [ -z "$APK" ]; then
-              echo "APK x86_64 introuvable" >&2
-              find build-android-x86_64 -name '*.apk' >&2
-              exit 1
-            fi
-            adb install -r "$APK"
-            adb logcat -c
-            START=$(adb shell am start -W -n com.qfluidsynthmobile/org.qtproject.qt.android.bindings.QtActivity)
-            echo "$START"
-            echo "$START" | tr -d '\r' | grep -q 'Status: ok'
-            sleep 10
-            PID=$(adb shell pidof com.qfluidsynthmobile | tr -d '\r')
-            if [ -z "$PID" ]; then
-              echo "Le processus de l'application n'est plus actif" >&2
-              adb logcat -d > emulator-logcat.txt
-              tail -n 200 emulator-logcat.txt >&2
-              exit 1
-            fi
-            echo "Application active (PID $PID)"
-            RESUMED=$(adb shell dumpsys activity activities | tr -d '\r' | grep -E 'ResumedActivity' || true)
-            echo "$RESUMED"
-            echo "$RESUMED" | grep -q 'com.qfluidsynthmobile'
-            adb logcat -d > emulator-logcat.txt
-            if grep -Eq 'FATAL EXCEPTION|Fatal signal.*(qfluidsynth|com\.qfluidsynthmobile)|Process com\.qfluidsynthmobile.*has died' emulator-logcat.txt; then
-              echo "Crash détecté dans logcat" >&2
-              tail -n 200 emulator-logcat.txt >&2
-              exit 1
-            fi
-            echo "Démarrage sur émulateur OK"
+            APK=$(find build-android-x86_64 -path '*/outputs/apk/release/*.apk' | sort | head -n 1); test -n "$APK" || { find build-android-x86_64 -name '*.apk' >&2; echo "APK x86_64 introuvable" >&2; exit 1; }; echo "APK : $APK"; adb install -r "$APK"; adb logcat -c; START=$(adb shell am start -W -n com.qfluidsynthmobile/org.qtproject.qt.android.bindings.QtActivity); echo "$START"; echo "$START" | tr -d '\r' | grep -q 'Status: ok'; sleep 10; PID=$(adb shell pidof com.qfluidsynthmobile | tr -d '\r'); test -n "$PID" || { echo "Processus absent" >&2; adb logcat -d > emulator-logcat.txt; tail -n 200 emulator-logcat.txt >&2; exit 1; }; echo "Application active (PID $PID)"; RESUMED=$(adb shell dumpsys activity activities | tr -d '\r' | grep -E 'ResumedActivity' || true); echo "$RESUMED"; echo "$RESUMED" | grep -q 'com.qfluidsynthmobile'; adb logcat -d > emulator-logcat.txt; grep -Eq 'FATAL EXCEPTION|Fatal signal.*(qfluidsynth|com\.qfluidsynthmobile)|Process com\.qfluidsynthmobile.*has died' emulator-logcat.txt && { echo "Crash détecté dans logcat" >&2; tail -n 200 emulator-logcat.txt >&2; exit 1; } || true; echo "Démarrage sur émulateur OK"
 
       - name: Téléverser le logcat de l'émulateur
         if: always()
