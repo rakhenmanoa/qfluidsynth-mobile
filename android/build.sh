@@ -61,6 +61,8 @@ export "RANLIB_${RUST_TARGET//-/_}=$TOOLCHAIN/llvm-ranlib"
 export "CFLAGS_${RUST_TARGET//-/_}=--sysroot=$SYSROOT"
 export "CXXFLAGS_${RUST_TARGET//-/_}=--sysroot=$SYSROOT"
 export "BINDGEN_EXTRA_CLANG_ARGS=--sysroot=$SYSROOT"
+# Qt Android n'exporte pas qt_resourceFeatureZstd : ressources non compressées.
+export CXX_QT_AUTORCC_OPTIONS=--no-compress
 
 QT_CMAKE="$QT_ANDROID/bin/qt-cmake"
 if [ ! -x "$QT_CMAKE" ]; then
