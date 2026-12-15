@@ -361,7 +361,8 @@ jobs:
           emulator-boot-timeout: 900
           emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           script: |
-            set -euo pipefail
+            # L'action exécute ce script via /bin/sh (dash) : pas de pipefail.
+            set -eu
             APK=$(find build-android-x86_64 -path '*/outputs/apk/release/*.apk' | sort | head -n 1)
             if [ -z "$APK" ]; then
               echo "APK x86_64 introuvable" >&2
