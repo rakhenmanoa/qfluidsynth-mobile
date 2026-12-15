@@ -185,15 +185,224 @@ jobs:
               --key-pass pass:android --out "dist/qfluidsynth-mobile-${VERSION}-arm64-v8a.apk" aligned.apk
           fi
 
+      - name: Vérifier l'APK (signature, alignement, contenu)
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          APK=$(find dist -maxdepth 1 -name '*.apk' | sort | head -n 1)
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "APK signé introuvable dans dist/" >&2
+            exit 1
+          fi
+          echo "APK vérifié : $APK"
+
+          echo "== Signature =="
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          "$BUILD_TOOLS/apksigner" verify --min-sdk-version 28 "$APK"
+
+          echo "== Alignement =="
+          "$BUILD_TOOLS/zipalign" -c 4 "$APK"
+
+          echo "== Manifeste =="
+          BADGING="$("$BUILD_TOOLS/aapt" dump badging "$APK")"
+          echo "$BADGING"
+          grep -q "^package: name='com.qfluidsynthmobile'" <<<"$BADGING"
+          grep -q "^sdkVersion:'28'" <<<"$BADGING"
+          grep -q "^targetSdkVersion:'35'" <<<"$BADGING"
+          grep -q "native-code: 'arm64-v8a'" <<<"$BADGING"
+          grep -q "launchable-activity: name='org.qtproject.qt.android.bindings.QtActivity'" <<<"$BADGING"
+          if grep -q "^application-debuggable" <<<"$BADGING"; then
+            echo "APK marqué debuggable" >&2
+            exit 1
+          fi
+
+          echo "== Contenu =="
+          unzip -Z1 "$APK" > apk-contents.txt
+          for entry in \
+            AndroidManifest.xml \
+            classes.dex \
+            resources.arsc \
+            lib/arm64-v8a/libqfluidsynth_mobile_arm64-v8a.so \
+            lib/arm64-v8a/libQt6Core_arm64-v8a.so \
+            lib/arm64-v8a/libQt6Gui_arm64-v8a.so \
+            lib/arm64-v8a/libQt6Qml_arm64-v8a.so \
+            lib/arm64-v8a/libQt6Quick_arm64-v8a.so \
+            lib/arm64-v8a/libQt6QuickControls2_arm64-v8a.so \
+            lib/arm64-v8a/libplugins_platforms_qtforandroid_arm64-v8a.so; do
+            if ! grep -Fxq "$entry" apk-contents.txt; then
+              echo "Entrée manquante dans l'APK : $entry" >&2
+              exit 1
+            fi
+          done
+          if ! unzip -p "$APK" 'classes*.dex' | grep -aq 'Lcom/qfluidsynthmobile/AndroidMidi;'; then
+            echo "Classe Java AndroidMidi absente du DEX" >&2
+            exit 1
+          fi
+          mkdir -p apk-check
+          unzip -p "$APK" lib/arm64-v8a/libqfluidsynth_mobile_arm64-v8a.so > apk-check/libqfluidsynth_mobile_arm64-v8a.so
+          file apk-check/libqfluidsynth_mobile_arm64-v8a.so | grep -q 'ARM aarch64'
+          echo "Vérification statique OK"
+
       - uses: actions/upload-artifact@v4
         with:
           name: apk
           path: dist/*.apk
           if-no-files-found: error
 
+  emulator:
+    name: Démarrage APK sur émulateur x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: SDK, NDK et image système (x86_64)
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$SDK"
+          export ANDROID_HOME="$SDK"
+          SDKMAN="$(command -v sdkmanager || find "$SDK/cmdline-tools" -name sdkmanager -type f | sort | tail -n 1)"
+          yes | "$SDKMAN" --licenses >/dev/null || true
+          "$SDKMAN" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "emulator" "system-images;android-35;google_apis;x86_64"
+          NDK_DIR="$SDK/ndk/27.2.12479018"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Outils Rust + cible x86_64
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - name: Qt 6 hôte et Android x86_64 (aqtinstall)
+        run: |
+          python3 -m pip install --user aqtinstall
+          export PATH="$HOME/.local/bin:$PATH"
+          aqt install-qt linux desktop 6.8.3 linux_gcc_64 -O /opt/Qt
+          aqt install-qt linux android 6.8.3 android_x86_64 -O /opt/Qt
+          echo "QT_HOST_PATH=/opt/Qt/6.8.3/gcc_64" >> "$GITHUB_ENV"
+          echo "QT_ANDROID=/opt/Qt/6.8.3/android_x86_64" >> "$GITHUB_ENV"
+          echo "QMAKE=/opt/Qt/6.8.3/android_x86_64/bin/qmake" >> "$GITHUB_ENV"
+          echo "/opt/Qt/6.8.3/gcc_64/bin" >> "$GITHUB_PATH"
+
+      - name: FluidSynth NDK x86_64 (vcpkg)
+        run: |
+          set -euo pipefail
+          export VCPKG_ROOT=/opt/vcpkg
+          sudo git clone --depth 1 https://github.com/microsoft/vcpkg /opt/vcpkg
+          sudo /opt/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          /opt/vcpkg/vcpkg install fluidsynth:x86_64-android --triplet x86_64-android
+          echo "FLUIDSYNTH_ANDROID_PREFIX=/opt/vcpkg/installed/x86_64-android" >> "$GITHUB_ENV"
+          echo "VCPKG_ROOT=/opt/vcpkg" >> "$GITHUB_ENV"
+
+      - name: Miroir Maven Central (évite les 429 de repo.maven.apache.org)
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/maven-mirror.gradle" <<'GRADLE'
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+          def rewrite = { repositories ->
+              repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def url = repo.url.toString()
+                      if (url.startsWith("https://repo.maven.apache.org/maven2") || url.startsWith("https://repo1.maven.org/maven2")) {
+                          repo.url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+                      }
+                  }
+              }
+          }
+          allprojects {
+              buildscript { rewrite(repositories) }
+              rewrite(repositories)
+          }
+          GRADLE
+
+      - name: Compiler l'APK de test x86_64
+        env:
+          ANDROID_ABI: x86_64
+        run: |
+          set -euo pipefail
+          ./android/build.sh "$PWD/build-android-x86_64"
+
+      - name: Activer KVM
+        id: kvm
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            sleep 1
+          fi
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            ls -l /dev/kvm
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::/dev/kvm indisponible : test de démarrage sur émulateur ignoré."
+          fi
+
+      - name: Démarrer l'APK sur l'émulateur Android 35
+        if: steps.kvm.outputs.available == 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-boot-timeout: 900
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: |
+            set -euo pipefail
+            APK=$(find build-android-x86_64 -path '*/outputs/apk/release/*.apk' | sort | head -n 1)
+            if [ -z "$APK" ]; then
+              echo "APK x86_64 introuvable" >&2
+              find build-android-x86_64 -name '*.apk' >&2
+              exit 1
+            fi
+            adb install -r "$APK"
+            adb logcat -c
+            START=$(adb shell am start -W -n com.qfluidsynthmobile/org.qtproject.qt.android.bindings.QtActivity)
+            echo "$START"
+            echo "$START" | tr -d '\r' | grep -q 'Status: ok'
+            sleep 10
+            PID=$(adb shell pidof com.qfluidsynthmobile | tr -d '\r')
+            if [ -z "$PID" ]; then
+              echo "Le processus de l'application n'est plus actif" >&2
+              adb logcat -d > emulator-logcat.txt
+              tail -n 200 emulator-logcat.txt >&2
+              exit 1
+            fi
+            echo "Application active (PID $PID)"
+            RESUMED=$(adb shell dumpsys activity activities | tr -d '\r' | grep -E 'ResumedActivity' || true)
+            echo "$RESUMED"
+            echo "$RESUMED" | grep -q 'com.qfluidsynthmobile'
+            adb logcat -d > emulator-logcat.txt
+            if grep -Eq 'FATAL EXCEPTION|Fatal signal.*(qfluidsynth|com\.qfluidsynthmobile)|Process com\.qfluidsynthmobile.*has died' emulator-logcat.txt; then
+              echo "Crash détecté dans logcat" >&2
+              tail -n 200 emulator-logcat.txt >&2
+              exit 1
+            fi
+            echo "Démarrage sur émulateur OK"
+
+      - name: Téléverser le logcat de l'émulateur
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-logcat
+          path: emulator-logcat.txt
+          if-no-files-found: ignore
+
   release:
     name: Publier la release GitHub
-    needs: [appimage, android]
+    needs: [appimage, android, emulator]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:

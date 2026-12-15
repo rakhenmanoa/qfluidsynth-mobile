@@ -67,14 +67,24 @@ L'APK est produit dans `build-android/android-build/build/outputs/apk/release/`.
 - Le sélecteur de fichiers Qt renvoie une URI `content://` : elle est copiée
   dans le stockage privé avant chargement par FluidSynth.
 
+## Vérification automatique (CI)
+
+Le workflow `.github/workflows/release.yml` vérifie chaque APK arm64-v8a
+avant publication :
+
+- signature (`apksigner verify`, schémas v1/v2/v3), alignement `zipalign` ;
+- manifeste et contenu (`aapt dump badging`, bibliothèques Qt/libqfluidsynth
+  et classe Java `AndroidMidi` présentes, non debuggable) ;
+- un job `emulator` construit une variante x86_64 pour installer et démarrer
+  l'application sur un émulateur Android 35 (processus actif, activité au
+  premier plan, absence de crash dans logcat). Le test est ignoré avec un
+  avertissement si `/dev/kvm` n'est pas disponible ; le logcat est conservé
+  en artefact.
+
 ## Limites connues de ce portage
 
-- Aucun SDK/NDK/Qt Android n'était disponible dans l'environnement de
-  développement : **l'APK n'a pas été compilé ni exécuté**. Seule la
-  compilation croisée Rust de la feature `android-port` et la compilation
-  Linux ont été vérifiées.
-- Java n'a pas pu être compilé (pas de SDK Android) ; les appels JNI suivent
-  l'API `android.media.midi` (API 23+), le manifeste cible minSdk 28.
+- L'APK arm64-v8a n'est pas exécuté sur un appareil Android réel par la CI ;
+  le démarrage est vérifié sur émulateur avec la variante x86_64.
 - Le build Qt/CMake Android + `cxx-qt` + FluidSynth NDK peut demander des
   ajustements de chemins (`QMAKE`, sysroot GLib) selon le kit installé.
 - Pas de service de premier plan ni de focus audio : la lecture s'arrête
