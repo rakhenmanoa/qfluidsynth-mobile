@@ -8,6 +8,10 @@
 
 #include <cstdio>
 
+#if defined(Q_OS_ANDROID)
+#include <android/log.h>
+#endif
+
 namespace {
 
 QGuiApplication *appInstance = nullptr;
@@ -40,6 +44,16 @@ void qtMessageHandler(QtMsgType type, const QMessageLogContext &context,
                  context.category != nullptr ? context.category : "default",
                  message.toUtf8().constData());
     std::fflush(stderr);
+#if defined(Q_OS_ANDROID)
+    // Sur Android, stderr n'est pas visible dans logcat : on journalise aussi
+    // via __android_log pour garder une trace (indispensable en CI émulateur).
+    const char *tag = context.category != nullptr ? context.category : "default";
+    const int prio = type == QtFatalMsg || type == QtCriticalMsg ? ANDROID_LOG_ERROR
+                     : type == QtWarningMsg                      ? ANDROID_LOG_WARN
+                     : type == QtInfoMsg                         ? ANDROID_LOG_INFO
+                                                                : ANDROID_LOG_DEBUG;
+    __android_log_print(prio, tag, "%s", message.toUtf8().constData());
+#endif
 }
 
 } // namespace
@@ -106,6 +120,10 @@ int qfluidsynth_mobile_app_exec()
         // Sans fenêtre et sans erreur visible : on sort en échec clair.
         std::fprintf(stderr, "qfluidsynth-mobile: le chargement QML a échoué\n");
         std::fflush(stderr);
+#if defined(Q_OS_ANDROID)
+        __android_log_print(ANDROID_LOG_ERROR, "qfluidsynth-mobile",
+                            "le chargement QML a échoué");
+#endif
         return 1;
     }
     return code;
