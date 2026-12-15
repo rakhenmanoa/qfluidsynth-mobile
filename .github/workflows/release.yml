@@ -299,8 +299,9 @@ jobs:
           export VCPKG_ROOT=/opt/vcpkg
           sudo git clone --depth 1 https://github.com/microsoft/vcpkg /opt/vcpkg
           sudo /opt/vcpkg/bootstrap-vcpkg.sh -disableMetrics
-          /opt/vcpkg/vcpkg install fluidsynth:x86-android --triplet x86-android
-          echo "FLUIDSYNTH_ANDROID_PREFIX=/opt/vcpkg/installed/x86_64-android" >> "$GITHUB_ENV"
+          /opt/vcpkg/vcpkg install fluidsynth:x64-android --triplet x64-android
+          test -n "$(find /opt/vcpkg/installed/x64-android -name 'libfluidsynth.*' -type f | head -n 1)" || { echo "libfluidsynth introuvable sous /opt/vcpkg/installed/x64-android" >&2; find /opt/vcpkg/installed/x64-android -maxdepth 4 -type f | head -n 50 >&2; exit 1; }
+          echo "FLUIDSYNTH_ANDROID_PREFIX=/opt/vcpkg/installed/x64-android" >> "$GITHUB_ENV"
           echo "VCPKG_ROOT=/opt/vcpkg" >> "$GITHUB_ENV"
 
       - name: Miroir Maven Central (évite les 429 de repo.maven.apache.org)
