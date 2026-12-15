@@ -299,7 +299,7 @@ jobs:
           export VCPKG_ROOT=/opt/vcpkg
           sudo git clone --depth 1 https://github.com/microsoft/vcpkg /opt/vcpkg
           sudo /opt/vcpkg/bootstrap-vcpkg.sh -disableMetrics
-          /opt/vcpkg/vcpkg install fluidsynth:x86_64-android --triplet x86_64-android
+          /opt/vcpkg/vcpkg install fluidsynth:x86-android --triplet x86-android
           echo "FLUIDSYNTH_ANDROID_PREFIX=/opt/vcpkg/installed/x86_64-android" >> "$GITHUB_ENV"
           echo "VCPKG_ROOT=/opt/vcpkg" >> "$GITHUB_ENV"
 
