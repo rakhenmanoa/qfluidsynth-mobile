@@ -6,7 +6,7 @@ FluidSynth/CPAL, et remplace toute la couche Linux spécifique :
 | Linux | Android |
 | --- | --- |
 | ALSA séquenceur + RawMIDI (`alsa`) | API `android.media.midi` via JNI (`src/android.rs`, `android/src/com/qfluidsynthmobile/AndroidMidi.java`) |
-| CPAL/ALSA + PipeWire (`PIPEWIRE_LATENCY`) | CPAL/Oboe (Android, API 26+), aucun réglage PipeWire |
+| CPAL/ALSA + PipeWire (`PIPEWIRE_LATENCY`) | CPAL/Oboe (Android, API 28+), aucun réglage PipeWire |
 | `/sys` USB et cartes ALSA | `MidiDeviceInfo` + `UsbDevice` (nom, fabricant, produit, vid:pid, n° de série, ports) |
 | `~/.config/qfluidsynth-mobile` | dossier privé `Context.getFilesDir()` |
 | SoundFont par chemin | sélecteur Qt (`content://` copié dans `files/soundfonts/`) |
@@ -33,7 +33,7 @@ FluidSynth/CPAL, et remplace toute la couche Linux spécifique :
 
 - Qt 6 pour Android (`android_arm64_v8a`) + Qt 6 hôte (pour `cxx-qt`), avec
   `QT_ANDROID` et `QT_HOST_PATH`.
-- SDK/NDK Android (minSdk 26), JDK 17.
+- SDK/NDK Android (minSdk 28), JDK 17.
 - Cible Rust : `rustup target add aarch64-linux-android`.
 - `libfluidsynth` (et ses dépendances, GLib) compilée pour le NDK arm64-v8a,
   exposée par `FLUIDSYNTH_ANDROID_PREFIX`.
@@ -74,7 +74,7 @@ L'APK est produit dans `build-android/android-build/build/outputs/apk/release/`.
   compilation croisée Rust de la feature `android-port` et la compilation
   Linux ont été vérifiées.
 - Java n'a pas pu être compilé (pas de SDK Android) ; les appels JNI suivent
-  l'API `android.media.midi` (API 23+), le manifeste cible minSdk 26.
+  l'API `android.media.midi` (API 23+), le manifeste cible minSdk 28.
 - Le build Qt/CMake Android + `cxx-qt` + FluidSynth NDK peut demander des
   ajustements de chemins (`QMAKE`, sysroot GLib) selon le kit installé.
 - Pas de service de premier plan ni de focus audio : la lecture s'arrête

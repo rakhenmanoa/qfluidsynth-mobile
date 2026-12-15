@@ -6,7 +6,7 @@
 #       QT_ANDROID=/chemin/vers/Qt/6.x.y/android_arm64_v8a
 #   - Qt 6 hôte (pour qmake/cxx-qt) :
 #       QT_HOST_PATH=/chemin/vers/Qt/6.x.y/gcc_64
-#   - SDK + NDK Android (minSdk 26) :
+#   - SDK + NDK Android (minSdk 28) :
 #       ANDROID_SDK_ROOT=/chemin/Android/Sdk
 #       ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/<version>
 #   - JDK 17 et Gradle (fourni par Qt pour la génération de l'APK)
@@ -35,8 +35,8 @@ case "$ABI" in
 esac
 
 TOOLCHAIN="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
-CLANG="$TOOLCHAIN/${TOOL_PREFIX}26-clang"
-CLANGXX="$TOOLCHAIN/${TOOL_PREFIX}26-clang++"
+CLANG="$TOOLCHAIN/${TOOL_PREFIX}28-clang"
+CLANGXX="$TOOLCHAIN/${TOOL_PREFIX}28-clang++"
 AR="$TOOLCHAIN/llvm-ar"
 if [ ! -x "$CLANG" ]; then
   echo "Compilateur NDK introuvable : $CLANG" >&2
@@ -72,7 +72,7 @@ fi
 ARGS=(
   -S "$HERE" -B "$BUILD_DIR"
   -DANDROID_ABI="$ABI"
-  -DANDROID_PLATFORM=android-26
+  -DANDROID_PLATFORM=android-28
   -DCMAKE_BUILD_TYPE=Release
   -DRUST_TARGET="$RUST_TARGET"
   -DRUST_PROFILE=release
