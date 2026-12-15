@@ -41,7 +41,7 @@ add_custom_command(
     VERBATIM
 )
 
-qt_add_executable(qfluidsynth_mobile SHARED "${CMAKE_SOURCE_DIR}/../android_main.cpp")
+qt_add_executable(qfluidsynth_mobile "${CMAKE_SOURCE_DIR}/../android_main.cpp")
 add_custom_target(qfluidsynth_rust DEPENDS "${RUST_LIB}")
 add_dependencies(qfluidsynth_mobile qfluidsynth_rust)
 
