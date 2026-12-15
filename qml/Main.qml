@@ -89,7 +89,6 @@ ApplicationWindow {
     readonly property var keyboardInfo: {
         try { var p = JSON.parse(controller.keyboard_info_json || "{}"); return p instanceof Object ? p : {} } catch (e) { return {} }
     }
-    readonly property bool hasKeyboardInfo: Object.keys(keyboardInfo).length > 0
     // Un statut qui contient de quoi alerter (échec, clavier absent) allume la
     // pastille en ambre plutôt qu'en teal.
     readonly property bool statusWarns: /✗|non détecté|impossible|échou|perdu|muet/.test(controller.status_text)

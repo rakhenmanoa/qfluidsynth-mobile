@@ -417,7 +417,13 @@ fn create_fluid(
                 ids.push(-1);
                 continue;
             }
-            let cpath = CString::new(path.as_str()).map_err(|_| "Chemin invalide".to_string())?;
+            // Un chemin avec un NUL ne peut pas être chargé : on le marque
+            // invalide (-1) plutôt que de sortir en erreur, ce qui fuyait
+            // le synthétiseur et les réglages déjà créés.
+            let Ok(cpath) = CString::new(path.as_str()) else {
+                ids.push(-1);
+                continue;
+            };
             let id = fluid_synth_sfload(synth, cpath.as_ptr(), 1);
             ids.push(id);
         }
@@ -584,12 +590,28 @@ pub fn filter_alsa_noise() {
             use std::os::fd::FromRawFd as _;
             let input = std::fs::File::from_raw_fd(read_fd);
             let mut output = std::fs::File::from_raw_fd(saved);
-            for line in BufReader::new(input).lines() {
-                let Ok(line) = line else { break };
-                if line.starts_with("ALSA lib ") {
+            // Octets bruts plutôt que `lines()` (UTF-8) : une ligne non-UTF8
+            // ne doit pas tuer le filtre, sinon le tube déborde et le
+            // producteur stderr se bloque. On retire juste le '\n' final
+            // pour tester le préfixe, on réécrit la ligne telle quelle.
+            let mut reader = BufReader::new(input);
+            loop {
+                let mut raw: Vec<u8> = Vec::new();
+                match reader.read_until(b'\n', &mut raw) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let line: &[u8] = match raw.last() {
+                    Some(b'\n') => &raw[..raw.len() - 1],
+                    _ => &raw,
+                };
+                if line.starts_with(b"ALSA lib ") {
                     continue;
                 }
-                if output.write_all(line.as_bytes()).is_err() || output.write_all(b"\n").is_err() {
+                if output.write_all(&raw).is_err() {
+                    break;
+                }
+                if raw.last() != Some(&b'\n') && output.write_all(b"\n").is_err() {
                     break;
                 }
                 let _ = output.flush();
@@ -637,7 +659,7 @@ pub fn list_midi_inputs() -> Vec<(String, String)> {
         Ok(s) => s,
         Err(_) => return out,
     };
-    let _ = seq.set_client_name(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile\0").unwrap());
+    let _ = seq.set_client_name(c"qfluidsynth-mobile");
     for client in alsa::seq::ClientIter::new(&seq) {
         let cid = client.get_client();
         // System (0) et Midi Through (14) ne sont pas des claviers : les
@@ -670,12 +692,12 @@ pub fn watch_device_changes(changed: Arc<std::sync::atomic::AtomicBool>) {
         Ok(seq) => seq,
         Err(_) => return,
     };
-    let _ = seq.set_client_name(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile watch\0").unwrap());
+    let _ = seq.set_client_name(c"qfluidsynth-mobile watch");
     // Port de *destination* (WRITE | SUBS_WRITE) : c'est le sens dans lequel
     // les annonces arrivent. Avec READ | SUBS_READ l'abonnement réussit mais
     // aucun événement n'est livré.
     let port = match seq.create_simple_port(
-        std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile watch\0").unwrap(),
+        c"qfluidsynth-mobile watch",
         PortCap::WRITE | PortCap::SUBS_WRITE,
         PortType::APPLICATION,
     ) {
@@ -761,7 +783,7 @@ pub fn resolve_local_control_target(port_id: &str) -> Result<LocalControlTarget,
     let client_id: i32 = parts[0].parse().map_err(|_| "Client MIDI invalide".to_string())?;
     let port_num: i32 = parts[1].parse().map_err(|_| "Port MIDI invalide".to_string())?;
     let seq = alsa::seq::Seq::open(None, Some(alsa::Direction::Playback), true).map_err(|e| format!("Impossible d'ouvrir le séquenceur ALSA : {e}"))?;
-    let _ = seq.set_client_name(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile\0").unwrap());
+    let _ = seq.set_client_name(c"qfluidsynth-mobile");
     let client_name = seq.get_any_client_info(client_id).ok().and_then(|info| info.get_name().ok().map(|s| s.to_string())).unwrap_or_else(|| format!("client {client_id}"));
     let mut writable: Option<i32> = None;
     for port in alsa::seq::PortIter::new(&seq, client_id) {
@@ -788,7 +810,32 @@ fn send_via_rawmidi(hw: &str, bytes: &[u8; 3]) -> Result<(), String> {
 fn send_via_amidi(hw: &str, bytes: &[u8; 3]) -> Result<(), String> {
     let hex = format!("{:02X} {:02X} {:02X}", bytes[0], bytes[1], bytes[2]);
     let port = format!("hw:{hw}");
-    let output = std::process::Command::new("amidi").args(["-p", &port, "-S", &hex]).output().map_err(|e| format!("Lancement de amidi impossible : {e}"))?;
+    // Délai borné (5 s) : un `amidi` bloqué sur un port mort ne doit pas
+    // figer l'appelant indéfiniment. `Child::wait` n'a pas de variante à
+    // délai dans std : on surveille l'enfant par sondages courts et on le
+    // tue à l'expiration, en lisant sa sortie ensuite.
+    let mut child = std::process::Command::new("amidi")
+        .args(["-p", &port, "-S", &hex])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Lancement de amidi impossible : {e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("amidi -p {port} -S \"{hex}\" a dépassé le délai de 5 s et a été interrompu"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("Suivi de amidi impossible : {e}")),
+        }
+    }
+    let output = child.wait_with_output().map_err(|e| format!("Lecture de la sortie de amidi impossible : {e}"))?;
     if output.status.success() { Ok(()) } else { let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string(); Err(format!("amidi -p {port} -S \"{hex}\" a échoué ({}) : {stderr}", output.status)) }
 }
 
@@ -846,8 +893,8 @@ pub fn seq_port_for_raw(hw: &str) -> Option<String> {
 
 fn send_cc_via_seq(client: i32, port: i32, param: u8, value: u8) -> Result<(), String> {
     let seq = alsa::seq::Seq::open(None, None, true).map_err(|e| format!("Impossible d'ouvrir le séquenceur ALSA : {e}"))?;
-    let _ = seq.set_client_name(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile\0").unwrap());
-    let our_port = seq.create_simple_port(std::ffi::CStr::from_bytes_with_nul(b"qfluidsynth-mobile out\0").unwrap(), alsa::seq::PortCap::READ | alsa::seq::PortCap::SUBS_READ, alsa::seq::PortType::MIDI_GENERIC).map_err(|e| format!("Impossible de créer le port de sortie : {e}"))?;
+    let _ = seq.set_client_name(c"qfluidsynth-mobile");
+    let our_port = seq.create_simple_port(c"qfluidsynth-mobile out", alsa::seq::PortCap::READ | alsa::seq::PortCap::SUBS_READ, alsa::seq::PortType::MIDI_GENERIC).map_err(|e| format!("Impossible de créer le port de sortie : {e}"))?;
     let our_client = seq.client_id().map_err(|e| format!("Client ALSA inconnu : {e}"))?;
     let ps = alsa::seq::PortSubscribe::empty().map_err(|e| format!("Abonnement ALSA impossible : {e}"))?;
     ps.set_sender(alsa::seq::Addr { client: our_client, port: our_port });
@@ -933,6 +980,9 @@ impl Player {
     /// chaque note jouée relançait une recherche de preset dans le callback
     /// audio.
     fn select_program(&mut self, channel: u8, bank: u16, program: u8) {
+        // Canal MIDI toujours ramené à 0..=15 : un canal hors plage venant
+        // d'ALSA ou de la CLI ne doit pas indexer les tableaux par canal.
+        let channel = channel & 0x0F;
         let channel_index = channel as usize;
         if self.selected_program[channel_index] == Some((bank, program)) {
             return;
@@ -1000,6 +1050,7 @@ impl Player {
             AudioCommand::StartPreview { bank, program, seconds } => self.start_preview(bank, program, seconds),
             AudioCommand::StopPreview => self.stop_preview(),
             AudioCommand::MidiNoteOn { channel, note, velocity } => {
+                let channel = channel & 0x0F;
                 if velocity == 0 {
                     unsafe { fluid_synth_noteoff(self.fluid.synth, channel as c_int, note as c_int); }
                 } else {
@@ -1010,9 +1061,11 @@ impl Player {
                 }
             }
             AudioCommand::MidiNoteOff { channel, note } => {
+                let channel = channel & 0x0F;
                 unsafe { fluid_synth_noteoff(self.fluid.synth, channel as c_int, note as c_int); }
             }
             AudioCommand::MidiProgramChange { channel, bank, program } => {
+                let channel = channel & 0x0F;
                 self.channel_bank[channel as usize] = bank;
                 self.channel_program[channel as usize] = program;
                 self.select_program(channel, bank, program);
@@ -1024,6 +1077,7 @@ impl Player {
                 }
             }
             AudioCommand::MidiControlChange { channel, param, value } => {
+                let channel = channel & 0x0F;
                 unsafe {
                     fluid_synth_cc(self.fluid.synth, channel as c_int, param as c_int, value as c_int);
                 }
@@ -1093,18 +1147,22 @@ impl Player {
         }
     }
 
-    fn render(&mut self, frames: usize, left: &mut [i16], right: &mut [i16]) {
+    fn render(&mut self, frames: usize, left: &mut [i16], right: &mut [i16]) -> bool {
         // Publie le nombre de voix actives sans jamais bloquer le callback.
         self.stats
             .frames
             .fetch_add(frames as u64, Ordering::Relaxed);
         self.callbacks = self.callbacks.wrapping_add(1);
-        if self.callbacks % 16 == 0 {
+        if self.callbacks.is_multiple_of(16) {
             let voices = unsafe { fluid_synth_get_active_voice_count(self.fluid.synth) }.max(0) as u32;
             self.stats.active_voices.store(voices, Ordering::Relaxed);
             self.stats.peak_voices.fetch_max(voices, Ordering::Relaxed);
         }
-        unsafe {
+        // Le retour du rendu compte : fluid_synth_write_s16 renvoie 0 en
+        // succès. Garder tel quel les tampons précédents (le callback
+        // ramène alors du son périmé en boucle) masquerait la panne ; on
+        // signale l'échec à l'appelant pour qu'il rende du silence.
+        let written = unsafe {
             fluid_synth_write_s16(
                 self.fluid.synth,
                 frames as c_int,
@@ -1114,8 +1172,10 @@ impl Player {
                 right.as_mut_ptr() as *mut c_void,
                 0,
                 1,
-            );
-        }
+            )
+        };
+        // fluid_synth_write_s16 renvoie 0 en succès, un code négatif en échec.
+        written == 0
     }
 }
 
@@ -1186,6 +1246,11 @@ pub struct SynthAudio {
 }
 
 impl SynthAudio {
+    // 8 paramètres : le moteur a besoin de la liste des SoundFonts, du
+    // périphérique, du gain, des effets et des options bas niveau. Un
+    // struct de paramètres toucherait tous les appels (bridge, CLI, tests)
+    // pour un gain purement cosmétique : l'avertissement est assumé ici.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         soundfonts: &[String],
         active: usize,
@@ -1307,8 +1372,13 @@ impl SynthAudio {
         let err_fn = move |err: cpal::StreamError| {
             let total = underruns.fetch_add(1, Ordering::Relaxed) + 1;
             let now = std::time::Instant::now();
-            let start = burst_start.unwrap_or(now);
-            if now.duration_since(start) > std::time::Duration::from_millis(500) {
+            // Fenêtre glissante réarmée : `burst_start` était lu via
+            // `unwrap_or(now)` sans jamais être assigné la première fois,
+            // donc non expiré, donc le compteur ne repartait jamais à 0.
+            let expired = burst_start
+                .map(|start| now.duration_since(start) > std::time::Duration::from_millis(500))
+                .unwrap_or(true);
+            if expired {
                 burst_start = Some(now);
                 burst = 0;
             }
@@ -1342,12 +1412,31 @@ impl SynthAudio {
                             player.apply(command);
                         }
                         let frames = data.len() / channels;
-                        if left.len() < frames { left.resize(frames, 0); right.resize(frames, 0); }
+                        // Tampons dimensionnés exactement à ce callback :
+                        // ils ne grossissent jamais durablement (pas de
+                        // `Vec` qui ne rétrécit jamais après un pic).
+                        if left.len() != frames {
+                            left.resize(frames, 0);
+                            right.resize(frames, 0);
+                        }
                         player.advance(frames as u32);
-                        player.render(frames, &mut left, &mut right);
+                        // En échec de rendu, silence plutôt que tampons périmés.
+                        if !player.render(frames, &mut left, &mut right) {
+                            left.fill(0);
+                            right.fill(0);
+                        }
                         for (index, frame) in data.chunks_exact_mut(channels).enumerate() {
-                            let value = $convert(left[index], right[index]);
-                            frame.fill(value);
+                            let (lv, rv) = ($convert(left[index], right[index]), $convert(right[index], left[index]));
+                            // Stéréo conservée sur les 2 premiers canaux,
+                            // mono répété ensuite seulement si le
+                            // périphérique a plus de 2 canaux (E19).
+                            for (ch, slot) in frame.iter_mut().enumerate() {
+                                *slot = match ch {
+                                    0 => lv,
+                                    1 => rv,
+                                    _ => lv,
+                                };
+                            }
                         }
                     },
                     err_fn,
@@ -1419,6 +1508,9 @@ impl SynthAudio {
     pub fn midi_note_off(&self, channel: u8, note: u8) {
         self.commands.push(AudioCommand::MidiNoteOff { channel, note });
     }
+    pub fn midi_all_sounds_off(&self) {
+        self.commands.push(AudioCommand::MidiAllNotesOff);
+    }
     pub fn set_active_soundfont(&self, index: usize) {
         self.commands.push(AudioCommand::SetActiveSoundfont(index));
     }
@@ -1453,13 +1545,12 @@ mod fx_tests {
     #[test]
     fn cc122_reaches_the_destination_port() {
         use alsa::seq::{EvCtrl, PortCap, PortType, Seq};
-        use std::ffi::CStr;
 
         let target = Seq::open(None, None, true).expect("séquenceur ALSA");
-        let _ = target.set_client_name(CStr::from_bytes_with_nul(b"qfs-cc-target\0").unwrap());
+        let _ = target.set_client_name(c"qfs-cc-target");
         let port = target
             .create_simple_port(
-                CStr::from_bytes_with_nul(b"in\0").unwrap(),
+                c"in",
                 PortCap::WRITE | PortCap::SUBS_WRITE,
                 PortType::MIDI_GENERIC,
             )
@@ -1509,13 +1600,12 @@ mod fx_tests {
     #[test]
     fn sending_cc122_keeps_our_input_route() {
         use alsa::seq::{Addr, EvNote, Event, EventType, PortCap, PortSubscribe, PortType, Seq};
-        use std::ffi::CStr;
 
         let keyboard = Seq::open(None, None, true).expect("séquenceur ALSA");
-        let _ = keyboard.set_client_name(CStr::from_bytes_with_nul(b"qfs-fake-keyboard\0").unwrap());
+        let _ = keyboard.set_client_name(c"qfs-fake-keyboard");
         let k_port = keyboard
             .create_simple_port(
-                CStr::from_bytes_with_nul(b"out\0").unwrap(),
+                c"out",
                 PortCap::READ | PortCap::SUBS_READ | PortCap::WRITE | PortCap::SUBS_WRITE,
                 PortType::MIDI_GENERIC,
             )
@@ -1524,10 +1614,10 @@ mod fx_tests {
 
         // Notre port d'entrée, tel que le crée le thread MIDI.
         let ours = Seq::open(None, None, true).expect("séquenceur ALSA");
-        let _ = ours.set_client_name(CStr::from_bytes_with_nul(b"qfs-fake-app\0").unwrap());
+        let _ = ours.set_client_name(c"qfs-fake-app");
         let in_port = ours
             .create_simple_port(
-                CStr::from_bytes_with_nul(b"in\0").unwrap(),
+                c"in",
                 PortCap::WRITE | PortCap::SUBS_WRITE,
                 PortType::MIDI_GENERIC,
             )
@@ -1604,10 +1694,10 @@ mod fx_tests {
         changed.store(false, Ordering::Relaxed);
 
         let seq = alsa::seq::Seq::open(None, None, true).expect("séquenceur ALSA disponible");
-        let _ = seq.set_client_name(std::ffi::CStr::from_bytes_with_nul(b"qfs-test-device\0").unwrap());
+        let _ = seq.set_client_name(c"qfs-test-device");
         let _port = seq
             .create_simple_port(
-                std::ffi::CStr::from_bytes_with_nul(b"probe\0").unwrap(),
+                c"probe",
                 PortCap::READ | PortCap::SUBS_READ,
                 PortType::MIDI_GENERIC,
             )
@@ -1645,7 +1735,7 @@ mod fx_tests {
         let commands = CommandSender::default();
         for (round, config) in configs.into_iter().enumerate() {
             let audio = SynthAudio::new(
-                &[sf.clone()],
+                std::slice::from_ref(&sf),
                 0,
                 "",
                 DEFAULT_GAIN,
@@ -1676,7 +1766,7 @@ mod fx_tests {
         let commands = CommandSender::default();
         let spawn = |config: AudioConfig| {
             SynthAudio::new(
-                &[sf.clone()],
+                std::slice::from_ref(&sf),
                 0,
                 "",
                 DEFAULT_GAIN,
@@ -1911,6 +2001,39 @@ mod fx_tests {
         assert_eq!(decode_cp1252(&[0x93, b'a', 0x94]), "\u{201C}a\u{201D}");
     }
 
+    /// E30 (SysEx) : un paquet Yamaha mal formé (mauvais préfixe, tronqué,
+    /// sans F7, trop long) est rejeté ; un paquet bien formé ne prétend
+    /// jamais un nombre de touches deviné.
+    #[test]
+    fn yamaha_inquiry_rejects_malformed_packets() {
+        // Préfixe faux.
+        assert!(super::parse_yamaha_inquiry(&[0xF0, 0x41, 0x10, 0x7D, 1, 2, 3, 4, 5, 6, 7, 0xF7]).is_none());
+        // Tronqué.
+        assert!(super::parse_yamaha_inquiry(&[0xF0, 0x43, 0x10]).is_none());
+        assert!(super::parse_yamaha_inquiry(&[]).is_none());
+        // Sans octet de fin F7.
+        assert!(super::parse_yamaha_inquiry(&[0xF0, 0x43, 0x10, 0x7D, 1, 2, 3, 4, 5, 6, 7, 8]).is_none());
+        // Trop long (> 512 octets) même avec le bon préfixe.
+        let mut long = vec![0x41u8; 600];
+        long[0] = 0xF0; long[1] = 0x43; long[2] = 0x10; long[3] = 0x7D; long[599] = 0xF7;
+        assert!(super::parse_yamaha_inquiry(&long).is_none());
+    }
+
+    #[test]
+    fn yamaha_inquiry_never_invents_a_key_count() {
+        // Paquet bien formé contenant des octets qui ressembleraient à une
+        // plage de touches (21..108) : ils ne doivent produire AUCUN
+        // nombre de touches — le format n'est pas deviné.
+        let mut pkt = vec![0xF0u8, 0x43, 0x10, 0x7D];
+        pkt.extend_from_slice(b"DGX-670");
+        pkt.push(21); pkt.push(108);
+        pkt.push(0xF7);
+        let info = super::parse_yamaha_inquiry(&pkt).expect("paquet valide");
+        assert!(info.sysex_reply);
+        assert!(info.keys_label.is_empty(), "touches inventées : {:?}", info.keys_label);
+        assert!(info.model.contains("DGX-670"), "modèle lu : {:?}", info.model);
+    }
+
     /// La liste ne contient que les presets banc 0 du fichier demandé :
     /// pour le SoundFont de test, les programmes sont triés, uniques et
     /// dans 0..=127 — aucun instrument d'un autre fichier ne s'y invite.
@@ -1954,21 +2077,18 @@ pub struct KeyboardInfo {
     pub sysex_reply: bool,
 }
 
-fn keys_label_from_range(low: u8, high: u8) -> String {
-    let low = low.min(high);
-    let count = high.saturating_sub(low).saturating_add(1);
-    let names = ["Do", "Do#", "Ré", "Ré#", "Mi", "Fa", "Fa#", "Sol", "Sol#", "La", "La#", "Si"];
-    let fmt = |n: u8| format!("{}{}", names[(n % 12) as usize], (n / 12) as i32 - 1);
-    format!("{count} touches ({}\u{2013}{})", fmt(low), fmt(high))
-}
 
 /// Épluche une réponse Yamaha « Device Inquiry » (octets SysEx complets).
 /// Format : F0 43 10 7D <device id> <response code> 00 4D … F7, où la
-/// charge utile contient, en ASCII, le modèle (ex. « DGX-670 »), l'id de
-/// groupe (ex. « DGX-670 ») et les plages de touches/doigts/pédales qu'on
-/// décode ici. Renvoie `None` si le paquet n'est pas un manifeste Yamaha.
+/// charge utile contient, en ASCII, le modèle (ex. « DGX-670 ») et l'id
+/// de groupe. Le nombre de touches n'est PAS déduit d'octets ambigus (voir
+/// plus bas) : il reste inconnu tant qu'aucun format vérifié ne le donne.
+/// Renvoie `None` si le paquet n'est pas un manifeste Yamaha.
 fn parse_yamaha_inquiry(data: &[u8]) -> Option<KeyboardInfo> {
-    if data.len() < 12 || data[0] != 0xF0 || data[1] != 0x43 || data[2] != 0x10 || data[3] != 0x7D {
+    // Préfixe Yamaha complet F0 43 10 7D et longueur bornée (réponse
+    // Device Inquiry courte) : tout paquet plus long ou mal formé est
+    // rejeté plutôt que « deviné ».
+    if data.len() < 12 || data.len() > 512 || data[0] != 0xF0 || data[1] != 0x43 || data[2] != 0x10 || data[3] != 0x7D {
         return None;
     }
     if *data.last()? != 0xF7 {
@@ -1988,17 +2108,13 @@ fn parse_yamaha_inquiry(data: &[u8]) -> Option<KeyboardInfo> {
             }
         }
     }
-    // Plages de notes touchées : les octets structurés qui restent après
-    // l'en-tête portent les bornes des zones clavier/pédales. On prend la
-    // première paire plausible (low <= high, étendue raisonnable).
-    let mut keys_label = String::new();
-    for window in data.windows(2) {
-        let (low, high) = (window[0], window[1]);
-        if low <= high && (21..=108).contains(&low) && (21..=108).contains(&high) && high - low >= 24 && high - low <= 87 {
-            keys_label = keys_label_from_range(low, high);
-            break;
-        }
-    }
+    // Nombre de touches : aucune supposition. L'ancienne heuristique
+    // ("première paire d'octets plausible entre 21 et 108") inventait des
+    // plages à partir d'octets sans rapport avec le clavier (en-têtes,
+    // identifiants…). Sans format de réponse documenté et vérifié sur le
+    // matériel, on laisse `keys_label` vide : l'interface affichera
+    // « Non communiqué » plutôt qu'un chiffre fabriqué.
+    let keys_label = String::new();
     Some(KeyboardInfo {
         model,
         keys_label,
@@ -2081,15 +2197,14 @@ pub fn keyboard_info(port_id: &str) -> KeyboardInfo {
 }
 
 fn query_yamaha_inquiry(seq_id: &str) -> Option<KeyboardInfo> {
-    use std::ffi::CStr;
     let parts: Vec<&str> = seq_id.split(':').collect();
     if parts.len() != 2 { return None; }
     let dst_client: i32 = parts[0].parse().ok()?;
     let dst_port: i32 = parts[1].parse().ok()?;
     let seq = alsa::seq::Seq::open(None, None, true).ok()?;
-    let _ = seq.set_client_name(CStr::from_bytes_with_nul(b"qfluidsynth-mobile info\0").unwrap());
+    let _ = seq.set_client_name(c"qfluidsynth-mobile info");
     let our_port = seq.create_simple_port(
-        CStr::from_bytes_with_nul(b"qfluidsynth-mobile inquiry\0").unwrap(),
+        c"qfluidsynth-mobile inquiry",
         alsa::seq::PortCap::READ | alsa::seq::PortCap::SUBS_READ,
         alsa::seq::PortType::MIDI_GENERIC,
     ).ok()?;

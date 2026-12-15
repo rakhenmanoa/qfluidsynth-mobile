@@ -43,10 +43,22 @@ fn main() {
     app::create("qfluidsynth-mobile");
 
     let mut engine = QQmlApplicationEngine::new();
+    if engine.is_null() {
+        eprintln!("qfluidsynth-mobile: impossible de créer le moteur QML");
+        std::process::exit(1);
+    }
+    // Détection d'échec AVANT le load : faute de quoi un QML invalide
+    // resterait invisible (fenêtre vide, code de sortie 0). Le pointeur
+    // brut est celui de l'objet C++ possédé par UniquePtr.
+    app::watch_engine(engine.as_ptr() as *mut std::ffi::c_void);
     if let Some(engine) = engine.as_mut() {
         engine.load(&QUrl::from(
             "qrc:/qt/qml/com/qfluidsynthmobile/qml/Main.qml",
         ));
+    }
+    if app::qml_load_failed() {
+        eprintln!("qfluidsynth-mobile: le chargement de l'interface QML a échoué");
+        std::process::exit(1);
     }
 
     std::process::exit(app::exec());

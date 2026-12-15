@@ -66,20 +66,11 @@ pub struct Settings {
 }
 
 /// Jeu d'effets nommé, enregistré par l'utilisateur.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomPreset {
     pub name: String,
     pub fx: crate::audio::SynthFxOptions,
-}
-
-impl Default for CustomPreset {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            fx: crate::audio::SynthFxOptions::default(),
-        }
-    }
 }
 
 fn default_interp() -> i32 {
@@ -182,6 +173,22 @@ pub fn load_from(path: &Path) -> ConfigFile {
         config.settings.gain = crate::audio::DEFAULT_GAIN;
     }
     config.settings.gain = config.settings.gain.min(crate::audio::MAX_GAIN);
+    // Programme MIDI borné 0..=127 (u8 lu depuis un JSON retouché à la main
+    // peut dépasser) et banque bornée au bank-select 14 bits.
+    if config.settings.program > 127 {
+        config.settings.program = 127;
+    }
+    if config.settings.bank > 0x3FFF {
+        config.settings.bank = 0x3FFF;
+    }
+    // L'index du SoundFont actif doit désigner une entrée existante.
+    if config.settings.active_soundfont >= config.settings.soundfonts.len() {
+        config.settings.active_soundfont = config
+            .settings
+            .soundfonts
+            .len()
+            .saturating_sub(1);
+    }
     if config.settings.soundfont.is_empty() {
         if let Some(first) = config.settings.soundfonts.first() {
             config.settings.soundfont = first.clone();
@@ -221,11 +228,33 @@ pub fn save_to(path: &Path, config: &ConfigFile) -> Result<(), String> {
     let json = serde_json::to_string_pretty(config)
         .map_err(|e| format!("Sérialisation de la configuration impossible: {e}"))?;
     // Écriture atomique : une coupure ne laisse pas un fichier tronqué.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)
-        .map_err(|e| format!("Impossible d'écrire {}: {e}", tmp.display()))?;
+    // Nom temporaire UNIQUE (processus + horodatage) : deux sauvegardes
+    // concurrentes ne se marchent plus dessus, et un reste d'un crash
+    // précédent n'est jamais réutilisé comme cible.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), stamp));
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| format!("Impossible d'écrire {}: {e}", tmp.display()))?;
+        file.write_all(json.as_bytes())
+            .map_err(|e| format!("Impossible d'écrire {}: {e}", tmp.display()))?;
+        // fsync du fichier avant le rename : sans cela, une coupure peut
+        // laisser un config.json vide ou tronqué malgré le rename atomique.
+        file.sync_all()
+            .map_err(|e| format!("Impossible de synchroniser {}: {e}", tmp.display()))?;
+    }
     std::fs::rename(&tmp, path)
         .map_err(|e| format!("Impossible de remplacer {}: {e}", path.display()))?;
+    // fsync du dossier parent pour que le rename lui-même soit durable.
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -347,6 +376,24 @@ mod tests {
         assert_eq!(cleaned.settings.custom_presets.len(), 1);
         assert_eq!(cleaned.settings.custom_presets[0].name, "ok");
         assert_eq!(cleaned.settings.custom_presets[0].fx.chorus_nr, 99);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// E30 (bornes au chargement) : programme au-delà de 127, banque au-delà
+    /// du bank-select 14 bits et index de SoundFont hors liste sont
+    /// ramenés à des valeurs sûres plutôt que propagés tels quels.
+    #[test]
+    fn load_from_bounds_program_bank_and_active_soundfont() {
+        let path = temp_path("bounds");
+        std::fs::write(
+            &path,
+            r#"{"settings":{"soundfonts":["/a.sf2","/b.sf2"],"soundfont":"/b.sf2","active_soundfont":99,"program":200,"bank":40000}}"#,
+        )
+        .unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.settings.program, 127);
+        assert_eq!(loaded.settings.bank, 0x3FFF);
+        assert_eq!(loaded.settings.active_soundfont, 1, "dernier SoundFont de la liste");
         let _ = std::fs::remove_file(path);
     }
 

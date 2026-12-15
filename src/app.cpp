@@ -2,6 +2,7 @@
 // QGuiApplication. Elle vit aussi longtemps que le processus.
 
 #include <QGuiApplication>
+#include <QQmlApplicationEngine>
 #include <QString>
 #include <QtGlobal>
 
@@ -10,6 +11,10 @@
 namespace {
 
 QGuiApplication *appInstance = nullptr;
+// Échec de chargement QML signalé par le moteur (nommé par Rust au moment
+// du load, voir qfluidsynth_mobile_app_watch_engine).
+static bool qmlLoadFailed = false;
+
 
 void qtMessageHandler(QtMsgType type, const QMessageLogContext &context,
                       const QString &message)
@@ -48,7 +53,14 @@ void qfluidsynth_mobile_app_create(const char *applicationName)
     }
 
     static int argc = 1;
-    static char name[] = "qfluidsynth-mobile";
+    // argv[0] repris du nom fourni par Rust (applicationName) plutôt qu'une
+    // chaîne codée en dur dupliquée ici : un seul nom de programme.
+    static char name[256] = "qfluidsynth-mobile";
+    if (applicationName != nullptr && applicationName[0] != '\0') {
+        // Copie dans le tampon persistant : argv doit vivre comme
+        // QGuiApplication.
+        std::snprintf(name, sizeof(name), "%s", applicationName);
+    }
     static char *argv[] = {name, nullptr};
 
     qInstallMessageHandler(qtMessageHandler);
@@ -65,12 +77,38 @@ void qfluidsynth_mobile_app_create(const char *applicationName)
     appInstance->setDesktopFileName(nameFromRust);
 }
 
+void qfluidsynth_mobile_app_watch_engine(void *enginePtr)
+{
+    if (enginePtr == nullptr) {
+        return;
+    }
+    auto *engine = static_cast<QQmlApplicationEngine *>(enginePtr);
+    // objectCreationFailed (Qt >= 6.4) : le load QML a échoué. On le retient
+    // pour que exec() rende un code d'erreur explicite au lieu d'une fenêtre
+    // vide silencieuse.
+    qmlLoadFailed = false;
+    QObject::connect(engine, &QQmlApplicationEngine::objectCreationFailed,
+                     engine, [](const QUrl &) { qmlLoadFailed = true; });
+}
+
+int qfluidsynth_mobile_app_qml_failed()
+{
+    return qmlLoadFailed ? 1 : 0;
+}
+
 int qfluidsynth_mobile_app_exec()
 {
     if (appInstance == nullptr) {
         return 1;
     }
-    return appInstance->exec();
+    const int code = appInstance->exec();
+    if (code == 0 && qmlLoadFailed) {
+        // Sans fenêtre et sans erreur visible : on sort en échec clair.
+        std::fprintf(stderr, "qfluidsynth-mobile: le chargement QML a échoué\n");
+        std::fflush(stderr);
+        return 1;
+    }
+    return code;
 }
 
 } // extern "C"

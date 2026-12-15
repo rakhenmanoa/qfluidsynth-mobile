@@ -72,7 +72,9 @@ pub mod qobject {
         #[qinvokable]
         fn apply_gain_value(self: Pin<&mut MidiController>, gain: f32);
 
-        #[qinvokable]
+        // Pas de #[qinvokable] : QML n'appelle que set_soundfont, qui
+        // délègue à add_soundfont en interne. Exposer les deux dupliquerait
+        // l'API sans aucun appelant QML.
         fn add_soundfont(self: Pin<&mut MidiController>, path: &QString);
 
         #[qinvokable]
@@ -153,7 +155,6 @@ use crate::audio::{
     AudioCommand, SynthAudio, SynthFxOptions, list_midi_inputs, list_output_devices,
 };
 use crate::storage::Settings;
-use alsa;
 use cxx_qt::CxxQtType;
 use cxx_qt_lib::QString;
 use std::pin::Pin;
@@ -260,6 +261,14 @@ impl NoteState {
         self.sus_high.store(0, Ordering::Relaxed);
         self.pedal.store(false, Ordering::Relaxed);
         self.pedal_value.store(0, Ordering::Relaxed);
+    }
+
+    /// Touches « sonores » avant un effacement complet (disconnect, changement
+    /// d'entrée) : chassées du visuel, elles doivent aussi être passées au
+    /// moteur en note-off, sinon elles continuent de sonner. La pédale retenue
+    /// ne compte pas : AllNotesOff/AllSoundsOff les coupe dans tous les cas.
+    fn held_notes(&self) -> Vec<u8> {
+        self.notes()
     }
 
     fn notes(&self) -> Vec<u8> {
@@ -465,6 +474,10 @@ pub struct MidiControllerRust {
     current_bank: Arc<AtomicU16>,
     /// Dernière liste publiée : l'interface n'est réécrite que sur changement.
     last_notes: Vec<u8>,
+    /// Cache de la dernière énumération de presets (chemin + presets) :
+    /// `list_soundfont_presets` crée un moteur FluidSynth complet, il ne
+    /// doit pas être relancé à chaque appel sur le fil Qt (E22).
+    presets_cache: Option<(String, Vec<crate::audio::Sf2Preset>)>,
 }
 
 impl Default for MidiControllerRust {
@@ -502,7 +515,7 @@ impl Default for MidiControllerRust {
             output_device: QString::from(&config.settings.output_device),
             gain: config.settings.gain,
             local_control: config.settings.local_control,
-            active_soundfont: config.settings.active_soundfont as i32,
+            active_soundfont: i32::try_from(config.settings.active_soundfont).unwrap_or(i32::MAX),
             midi_input: QString::from(&config.settings.midi_input),
             midi_connected: false,
             keyboard_info_json: QString::from(""),
@@ -549,11 +562,72 @@ impl Default for MidiControllerRust {
             notes: Arc::new(NoteState::default()),
             current_bank: Arc::new(AtomicU16::new(current_bank)),
             last_notes: Vec::new(),
+            presets_cache: Some((active_path.clone(), presets)),
         }
     }
 }
 
+// --- Helpers de nettoyage d'audit (n° 1 à 30) ---
+
+/// Arrête le fil de lecture MIDI sans le joindre : la boucle de lecture fait
+/// un `poll` court (20 ms), le fil voit le drapeau rapidement, mais un `join`
+/// sur le thread d'interface resterait sans recours si ALSA se bloquait un
+/// instant ; on supprime donc le handle et on laisse le fil mourir seul.
+/// La commande AllSoundsOff est poussée AVANT, pendant que la file est validée.
+fn silence_notes(notes: &Arc<NoteState>, audio: &Option<SynthAudio>, commands: &crate::audio::CommandSender) {
+    let held = notes.held_notes();
+    if held.is_empty() {
+        notes.clear();
+        return;
+    }
+    if let Some(audio) = audio {
+        audio.midi_all_sounds_off();
+    } else {
+        // Pas de moteur (flux fermé) : la file n'a pas de consommateur, mais
+        // elle survit à la reconstruction ; au prochain démarrage le moteur
+        // applique ses commandes en attente. On pousse quand même.
+        commands.push(crate::audio::AudioCommand::MidiAllNotesOff);
+    }
+    notes.clear();
+}
+
+/// Borne un index i32 en usize : les index négatifs deviennent impossibles
+/// à convertir au lieu de tourner en géants (négatif |u32::MAX…).
+fn idx_from_i32(index: i32) -> Option<usize> {
+    usize::try_from(index).ok()
+}
+
+/// Borne un index usize vers i32 pour les propriétés QML.
+fn i32_from_usize(index: usize) -> i32 {
+    i32::try_from(index).unwrap_or(i32::MAX)
+}
+
+/// Gain issu de l'interface : un NaN envoyé par QML corromprait la config
+/// (sérialisé en null, il casse le rechargement). On retombe sur le défaut.
+fn sanitized_gain(gain: f32) -> Option<f32> {
+    if gain.is_finite() && gain >= 0.0 {
+        Some(gain.clamp(0.0, crate::audio::MAX_GAIN))
+    } else {
+        None
+    }
+}
+
 impl MidiControllerRust {
+    /// Arrête le fil de lecture MIDI (arrêt non bloquant : aucun join).
+    fn stop_midi_thread(&mut self) {
+        if let Some(stop) = self.midi_stop.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        // Le handle est jeté sans join : le fil s'arrête à son prochain poll
+        // (20 ms). Drop d'un JoinHandle détache le fil, il ne l'attend pas.
+        self.midi_thread.take();
+    }
+
+    /// Extinction des notes sonores tenues (visuel + moteur).
+    fn silence_held_notes(&self) {
+        silence_notes(&self.notes, &self.audio, &self.commands);
+    }
+
     /// Crée le moteur audio seulement s'il n'existe pas encore.
     /// Reconstruire à chaque appel rechargeait tous les SoundFonts et
     /// coupait la sortie à chaque aperçu ou sélection de clavier.
@@ -648,10 +722,31 @@ impl qobject::MidiController {
     /// ajout, retrait, sélection) pour que la liste ne contienne que les
     /// instruments du fichier actif.
     fn refresh_instruments_for_active(mut self: Pin<&mut Self>) {
-        let presets = {
-            let path = active_soundfont_path(&self.rust().settings);
-            crate::audio::list_soundfont_presets(&path)
-        };
+        let path = active_soundfont_path(&self.rust().settings);
+        // Cache : même SoundFont actif qu'à la dernière énumération, on
+        // réémet sans relancer le moteur complet (coûteux sur le fil Qt).
+        if let Some((cached_path, presets)) = self.rust().presets_cache.clone() {
+            if cached_path == path {
+                self.as_mut().apply_presets(presets);
+                return;
+            }
+        }
+        // Sinon : énumération sur un fil d'arrière-plan (elle crée un
+        // moteur FluidSynth entier), puis publication via la file Qt.
+        use cxx_qt::Threading as _;
+        let qt_thread = self.qt_thread();
+        std::thread::spawn(move || {
+            let presets = crate::audio::list_soundfont_presets(&path);
+            let _ = qt_thread.queue(move |mut q| {
+                q.as_mut().rust_mut().presets_cache = Some((path.clone(), presets.clone()));
+                q.as_mut().apply_presets(presets);
+            });
+        });
+    }
+
+    /// Applique une liste de presets déjà énumérée (cache ou arrière-plan) :
+    /// borne le couple courant sur un preset réel et publie la liste.
+    fn apply_presets(mut self: Pin<&mut Self>, presets: Vec<crate::audio::Sf2Preset>) {
         let (bank, program) = clamp_preset_to_presets(
             self.rust().settings.bank,
             self.rust().settings.program,
@@ -668,6 +763,7 @@ impl qobject::MidiController {
         self.as_mut()
             .set_instruments_json(QString::from(&instruments_json(&presets)));
     }
+
 
     pub fn set_soundfont(mut self: Pin<&mut Self>, path: &QString) {
         self.as_mut().add_soundfont(path);
@@ -724,19 +820,17 @@ impl qobject::MidiController {
     /// Note enfoncée depuis le clavier visuel : elle emprunte le même chemin
     /// que le clavier physique (canal 0 du moteur) et s'allume aussitôt,
     /// même si la sortie audio doit d'abord être ouverte.
-    pub fn play_note(mut self: Pin<&mut Self>, note: i32, velocity: i32) {
+    pub fn play_note(self: Pin<&mut Self>, note: i32, velocity: i32) {
         let note = note.clamp(0, 127) as u8;
         let velocity = velocity.clamp(1, 127) as u8;
-        if let Err(err) = self.as_mut().rust_mut().ensure_audio() {
-            self.as_mut().set_soundfont_ok(false);
-            self.as_mut().set_status(QString::from(&err));
-            return;
-        }
-        if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
+        // Jamais d'ouverture de périphérique depuis le fil Qt : si le moteur
+        // n'est pas encore ouvert, la note sonore est perdue plutôt que de
+        // geler l'interface le temps de l'ouverture — le visuel s'allume
+        // dans tous les cas et le prochain appui jouera.
+        if let Some(audio) = self.rust().audio.as_ref() {
             audio.midi_note_on(0, note, velocity);
         }
-        self.as_mut().rust().notes.press(note);
-        self.as_mut().refresh_notes();
+        self.rust().notes.press(note);
     }
 
     /// Note relâchée depuis le clavier visuel : la touche s'éteint même si le
@@ -754,13 +848,27 @@ impl qobject::MidiController {
         let name = name.to_string();
         self.as_mut().rust_mut().settings.output_device = name.clone();
         self.as_mut().set_output_device(QString::from(&name));
-        let _ = self.as_mut().rust_mut().rebuild_engine();
+        if let Err(err) = self.as_mut().rust_mut().rebuild_engine() {
+            self.as_mut().set_soundfont_ok(false);
+            self.as_mut().set_status(QString::from(&format!("Sortie audio « {name} » en échec : {err}")));
+            return;
+        }
         self.as_mut().persist();
         self.as_mut().refresh_devices();
     }
 
     pub fn apply_gain_value(mut self: Pin<&mut Self>, gain: f32) {
-        let gain = gain.clamp(0.0, crate::audio::MAX_GAIN);
+        let gain = match sanitized_gain(gain) {
+            Some(g) => g,
+            None => {
+                // NaN/inf/négatif depuis QML : jamais jusqu'à FluidSynth ni
+                // dans la config (JSON le rendrait null et casserait le
+                // rechargement). On retombe sur le réglage persisté.
+                let fallback = self.rust().settings.gain;
+                self.as_mut().set_gain(fallback);
+                return;
+            }
+        };
         self.as_mut().rust_mut().settings.gain = gain;
         self.as_mut().set_gain(gain);
         if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
@@ -962,8 +1070,12 @@ impl qobject::MidiController {
     pub fn refresh_notes(mut self: Pin<&mut Self>) {
         let sustain = self.rust().notes.sustain();
         let pedal_value = self.rust().notes.pedal_value() as i32;
-        self.as_mut().set_sustain(sustain);
-        self.as_mut().set_pedal_value(pedal_value);
+        if sustain != self.rust().sustain {
+            self.as_mut().set_sustain(sustain);
+        }
+        if pedal_value != self.rust().pedal_value {
+            self.as_mut().set_pedal_value(pedal_value);
+        }
         let notes = self.rust().notes.notes();
         if notes == self.rust().last_notes {
             return;
@@ -1070,7 +1182,6 @@ impl qobject::MidiController {
         // touche tenue.
         self.as_mut().rust_mut().notes.clear();
         let message = "Clavier rétabli : Local On, contrôleurs réinitialisés, notes coupées.";
-        eprintln!("{message}");
         self.as_mut().set_status(QString::from(message));
     }
 
@@ -1155,7 +1266,11 @@ impl qobject::MidiController {
         }
         self.as_mut().set_soundfont_path(QString::from(&cleaned));
         self.as_mut().set_soundfont_ok(true);
-        let _ = self.as_mut().rust_mut().rebuild_engine();
+        if let Err(err) = self.as_mut().rust_mut().rebuild_engine() {
+            self.as_mut().set_soundfont_ok(false);
+            self.as_mut().set_status(QString::from(&format!("SoundFont ajouté mais moteur audio en échec : {err}")));
+            return;
+        }
         // La liste ne contient que les presets du SoundFont nouvellement actif.
         self.as_mut().refresh_instruments_for_active();
         self.as_mut().persist();
@@ -1164,7 +1279,7 @@ impl qobject::MidiController {
     }
 
     pub fn remove_soundfont(mut self: Pin<&mut Self>, index: i32) {
-        let index = index as usize;
+        let Some(index) = idx_from_i32(index) else { return };
         {
             let settings = &mut self.as_mut().rust_mut().settings;
             if settings.soundfonts.len() <= 1 { return; }
@@ -1179,8 +1294,11 @@ impl qobject::MidiController {
             }
             settings.soundfont = settings.soundfonts[settings.active_soundfont].clone();
         }
-        let _ = self.as_mut().rust_mut().rebuild_engine();
-        let active_index = self.rust().settings.active_soundfont as i32;
+        if let Err(err) = self.as_mut().rust_mut().rebuild_engine() {
+            self.as_mut().set_status(QString::from(&format!("SoundFont retiré mais moteur audio en échec : {err}")));
+            return;
+        }
+        let active_index = i32_from_usize(self.rust().settings.active_soundfont);
         self.as_mut().set_active_soundfont(active_index);
         self.as_mut().refresh_instruments_for_active();
         self.as_mut().persist();
@@ -1188,7 +1306,7 @@ impl qobject::MidiController {
     }
 
     pub fn apply_active_soundfont(mut self: Pin<&mut Self>, index: i32) {
-        let index = index as usize;
+        let Some(index) = idx_from_i32(index) else { return };
         let mut ok = false;
         {
             let settings = &mut self.as_mut().rust_mut().settings;
@@ -1200,9 +1318,11 @@ impl qobject::MidiController {
         }
         if ok {
             let soundfont = self.rust().settings.soundfont.clone();
-            self.as_mut().set_active_soundfont(index as i32);
+            self.as_mut().set_active_soundfont(i32_from_usize(index));
             self.as_mut().set_soundfont_path(QString::from(&soundfont));
-            let _ = self.as_mut().rust_mut().ensure_audio();
+            if let Err(err) = self.as_mut().rust_mut().ensure_audio() {
+                self.as_mut().set_status(QString::from(&format!("Moteur audio indisponible : {err}")));
+            }
             if let Some(audio) = self.as_mut().rust_mut().audio.as_ref() {
                 audio.set_active_soundfont(index);
             }
@@ -1217,15 +1337,10 @@ impl qobject::MidiController {
         // (Re)connexion explicite : on lève la suspension du rebranchement
         // automatique.
         self.as_mut().rust_mut().user_disconnected = false;
-        // Stop previous thread.
-        if let Some(stop) = self.as_mut().rust_mut().midi_stop.take() {
-            stop.store(true, Ordering::SeqCst);
-        }
-        if let Some(handle) = self.as_mut().rust_mut().midi_thread.take() {
-            let _ = handle.join();
-        }
-        // Les touches de l'ancienne entrée ne sont plus tenues par personne.
-        self.as_mut().rust_mut().notes.clear();
+        // Couper les notes encore tenues de l'ancienne entrée, puis arrêter
+        // son fil de lecture sans le joindre (poll court, 20 ms).
+        self.as_mut().rust_mut().silence_held_notes();
+        self.as_mut().rust_mut().stop_midi_thread();
 
         let id = id.to_string();
         // Le libellé est retenu : il survit au rebranchement, contrairement à
@@ -1263,14 +1378,13 @@ impl qobject::MidiController {
                             None => return, // pas d'équivalent sequencer : pas de notes
                         }
                     }
-                    use std::ffi::CStr;
                     let seq = match alsa::seq::Seq::open(None, None, true) {
                         Ok(s) => s,
                         Err(_) => return,
                     };
-                    let _ = seq.set_client_name(CStr::from_bytes_with_nul(b"qfluidsynth-mobile\0").unwrap());
+                    let _ = seq.set_client_name(c"qfluidsynth-mobile");
                     let our_port = match seq.create_simple_port(
-                        CStr::from_bytes_with_nul(b"qfluidsynth-mobile in\0").unwrap(),
+                        c"qfluidsynth-mobile in",
                         alsa::seq::PortCap::WRITE | alsa::seq::PortCap::SUBS_WRITE,
                         alsa::seq::PortType::MIDI_GENERIC,
                     ) {
@@ -1295,69 +1409,88 @@ impl qobject::MidiController {
                     let _ = seq.subscribe_port(&ps);
 
                     let mut input = seq.input();
+                    // Descripteurs ALSA (crate alsa 0.9.1) : le récepteur est
+                    // `(&seq, Some(Direction::Capture))` implantant
+                    // `alsa::poll::Descriptors`, dont `get()` donne les `pollfd`.
+                    use alsa::poll::Descriptors as _;
+                    let mut poll_fds: Vec<libc::pollfd> =
+                        (&seq, Some(alsa::Direction::Capture)).get().unwrap_or_default();
                     while !stop_clone.load(Ordering::Relaxed) {
-                        match input.event_input_pending(true) {
-                            Ok(n) if n > 0 => {
-                                if let Ok(ev) = input.event_input() {
-                                    use alsa::seq::{EvCtrl, EvNote};
-                                    match ev.get_type() {
-                                        alsa::seq::EventType::Noteon => {
-                                            if let Some(n) = ev.get_data::<EvNote>() {
-                                                if n.velocity == 0 {
-                                                    held.release(n.note);
-                                                    producer.push(AudioCommand::MidiNoteOff { channel: n.channel, note: n.note });
-                                                } else {
-                                                    held.press(n.note);
-                                                    producer.push(AudioCommand::MidiNoteOn { channel: n.channel, note: n.note, velocity: n.velocity });
-                                                }
-                                            }
+                        // Poll court (20 ms) : le drapeau d'arrêt est relu
+                        // souvent ; event_input_pending(true) pouvait dormir
+                        // indéfiniment si le clavier n'envoyait rien.
+                        if poll_fds.is_empty() {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            continue;
+                        }
+                        if alsa::poll::poll(&mut poll_fds, 20).is_err() {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            continue;
+                        }
+                        if !poll_fds.iter().any(|fd| fd.revents & libc::POLLIN != 0) {
+                            continue;
+                        }
+                        // Drain complet : on épuise le tampon avant de repoll.
+                        loop {
+                            if stop_clone.load(Ordering::Relaxed) { break; }
+                            match input.event_input_pending(false) {
+                                Ok(n) if n > 0 => {}
+                                _ => break,
+                            }
+                            let ev = match input.event_input() {
+                                Ok(ev) => ev,
+                                Err(_) => break,
+                            };
+                            use alsa::seq::{EvCtrl, EvNote};
+                            match ev.get_type() {
+                                alsa::seq::EventType::Noteon => {
+                                    if let Some(n) = ev.get_data::<EvNote>() {
+                                        if n.velocity == 0 {
+                                            held.release(n.note);
+                                            producer.push(AudioCommand::MidiNoteOff { channel: n.channel, note: n.note });
+                                        } else {
+                                            held.press(n.note);
+                                            producer.push(AudioCommand::MidiNoteOn { channel: n.channel, note: n.note, velocity: n.velocity });
                                         }
-                                        alsa::seq::EventType::Noteoff => {
-                                            if let Some(n) = ev.get_data::<EvNote>() {
-                                                held.release(n.note);
-                                                producer.push(AudioCommand::MidiNoteOff { channel: n.channel, note: n.note });
-                                            }
-                                        }
-                                        alsa::seq::EventType::Pgmchange => {
-                                            if let Some(c) = ev.get_data::<EvCtrl>() {
-                                                // Le clavier physique change le
-                                                // programme du canal ; la banque
-                                                // reste celle choisie dans
-                                                // l'interface (le Yamaha n'envoie
-                                                // pas de CC0/CC32 utile ici).
-                                                let bank = if c.channel == 0 {
-                                                    held_bank.load(Ordering::Relaxed)
-                                                } else {
-                                                    0
-                                                };
-                                                producer.push(AudioCommand::MidiProgramChange { channel: c.channel, bank, program: c.value as u8 });
-                                            }
-                                        }
-                                        alsa::seq::EventType::Controller => {
-                                            if let Some(c) = ev.get_data::<EvCtrl>() {
-                                                if c.param == 64 {
-                                                    // Pédale de sustain : on garde
-                                                    // les notes allumées côté
-                                                    // visuel, et FluidSynth gère
-                                                    // la tenue côté audio.
-                                                    held.set_pedal(c.value as u8);
-                                                    producer.push(AudioCommand::MidiControlChange {
-                                                        channel: c.channel,
-                                                        param: 64,
-                                                        value: c.value as u8,
-                                                    });
-                                                } else if c.param == 120 || c.param == 123 {
-                                                    held.clear();
-                                                    producer.push(AudioCommand::MidiAllNotesOff);
-                                                }
-                                            }
-                                        }
-                                        _ => {}
                                     }
                                 }
-                            }
-                            _ => {
-                                std::thread::sleep(std::time::Duration::from_millis(1));
+                                alsa::seq::EventType::Noteoff => {
+                                    if let Some(n) = ev.get_data::<EvNote>() {
+                                        held.release(n.note);
+                                        producer.push(AudioCommand::MidiNoteOff { channel: n.channel, note: n.note });
+                                    }
+                                }
+                                alsa::seq::EventType::Pgmchange => {
+                                    if let Some(c) = ev.get_data::<EvCtrl>() {
+                                        // Le clavier physique change le programme du canal ;
+                                        // la banque reste celle choisie dans l'interface
+                                        // (le Yamaha n'envoie pas de CC0/CC32 utile ici).
+                                        let bank = if c.channel == 0 {
+                                            held_bank.load(Ordering::Relaxed)
+                                        } else {
+                                            0
+                                        };
+                                        producer.push(AudioCommand::MidiProgramChange { channel: c.channel, bank, program: c.value as u8 });
+                                    }
+                                }
+                                alsa::seq::EventType::Controller => {
+                                    if let Some(c) = ev.get_data::<EvCtrl>() {
+                                        if c.param == 64 {
+                                            // Pédale de sustain : on garde les notes allumées
+                                            // côté visuel, et FluidSynth gère la tenue audio.
+                                            held.set_pedal(c.value as u8);
+                                            producer.push(AudioCommand::MidiControlChange {
+                                                channel: c.channel,
+                                                param: 64,
+                                                value: c.value as u8,
+                                            });
+                                        } else if c.param == 120 || c.param == 123 {
+                                            held.clear();
+                                            producer.push(AudioCommand::MidiAllNotesOff);
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1384,7 +1517,7 @@ impl qobject::MidiController {
     /// (quand la réponse SysEx Yamaha le fournit) et fonctions utilisées.
     /// Refusé hors connexion : le bouton « Info » est déjà grisé, ceci est
     /// la garde côté Rust.
-    pub fn request_keyboard_info(mut self: Pin<&mut Self>) {
+    pub fn request_keyboard_info(self: Pin<&mut Self>) {
         if !self.rust().midi_connected {
             return;
         }
@@ -1392,32 +1525,39 @@ impl qobject::MidiController {
         if port.is_empty() {
             return;
         }
-        let info = crate::audio::keyboard_info(&port);
-        let json = serde_json::json!({
-            "name": info.name,
-            "model": if info.model.is_empty() { serde_json::Value::String("Non communiqué par le clavier".to_string()) } else { serde_json::Value::String(info.model) },
-            "id": info.id_label,
-            "transport": info.transport_label,
-            "keys": if info.keys_label.is_empty() { "Non communiqué (ALSA ne le fournit pas et aucune réponse SysEx)".to_string() } else { info.keys_label },
-            "sysex": info.sysex_reply,
-            "functions": info.functions,
+        // `keyboard_info` interroge le clavier en SysEx (attente jusqu'à
+        // ~700 ms) : il ne doit pas bloquer le fil Qt. On le calcule sur un
+        // fil d'arrière-plan, puis on publie le JSON via la file Qt.
+        use cxx_qt::Threading as _;
+        let qt_thread = self.qt_thread();
+        std::thread::spawn(move || {
+            let info = crate::audio::keyboard_info(&port);
+            let json = serde_json::json!({
+                "name": info.name,
+                "model": if info.model.is_empty() { serde_json::Value::String("Non communiqué par le clavier".to_string()) } else { serde_json::Value::String(info.model) },
+                "id": info.id_label,
+                "transport": info.transport_label,
+                "keys": if info.keys_label.is_empty() { "Non communiqué (ALSA ne le fournit pas et aucune réponse SysEx)".to_string() } else { info.keys_label },
+                "sysex": info.sysex_reply,
+                "functions": info.functions,
+            });
+            let text = serde_json::to_string(&json).unwrap_or_else(|_| "{}".to_string());
+            // `.ok()` plutôt que panic si l'objet a été détruit entre-temps.
+            let _ = qt_thread.queue(move |mut q| {
+                q.as_mut().set_keyboard_info_json(QString::from(&text));
+            });
         });
-        self.as_mut().set_keyboard_info_json(QString::from(
-            &serde_json::to_string(&json).unwrap_or_else(|_| "{}".to_string()),
-        ));
     }
+
 
     /// Arrête le fil de lecture MIDI sans oublier le clavier sélectionné :
     /// « Connecter » pourra le reprendre, et le Local control se fige
     /// (grisé) tant qu'aucune entrée n'est active.
     pub fn disconnect_midi(mut self: Pin<&mut Self>) {
-        if let Some(stop) = self.as_mut().rust_mut().midi_stop.take() {
-            stop.store(true, Ordering::SeqCst);
-        }
-        if let Some(handle) = self.as_mut().rust_mut().midi_thread.take() {
-            let _ = handle.join();
-        }
-        self.as_mut().rust_mut().notes.clear();
+        // Couper le son d'abord (la file est encore validée), puis arrêter le
+        // fil de lecture sans le joindre : la boucle poll 20 ms voit le drapeau.
+        self.as_mut().rust_mut().silence_held_notes();
+        self.as_mut().rust_mut().stop_midi_thread();
         self.as_mut().rust_mut().user_disconnected = true;
         self.as_mut().set_midi_connected(false);
         self.as_mut()
@@ -1434,7 +1574,7 @@ impl qobject::MidiController {
         let sfs = self.rust().settings.soundfonts.clone();
         let output_device = self.rust().settings.output_device.clone();
         let gain = self.rust().settings.gain;
-        let active = self.rust().settings.active_soundfont as i32;
+        let active = i32_from_usize(self.rust().settings.active_soundfont);
         let midi_input = self.rust().settings.midi_input.clone();
         let local_control = self.rust().settings.local_control;
         self.as_mut().set_soundfonts_json(QString::from(&serde_json::to_string(&sfs).unwrap_or_else(|_| "[]".to_string())));
@@ -1460,7 +1600,6 @@ impl qobject::MidiController {
         } else {
             match crate::audio::send_local_control(&port, enabled) {
                 Ok(message) => {
-                    eprintln!("{message}");
                     self.as_mut().set_status(QString::from(&message));
                 }
                 Err(err) => {
@@ -1563,7 +1702,39 @@ impl qobject::MidiController {
 
 #[cfg(test)]
 mod tests {
-    use super::NoteState;
+    use super::{NoteState, sanitized_gain};
+
+    /// E30 (gain) : NaN/inf/négatif sont rejetés (None = garder l'ancien
+    /// réglage), les valeurs valides sont plafonnées à MAX_GAIN, zéro
+    /// (silence légitime) est conservé.
+    #[test]
+    fn sanitized_gain_rejects_non_finite_and_negative() {
+        assert_eq!(sanitized_gain(f32::NAN), None);
+        assert_eq!(sanitized_gain(f32::INFINITY), None);
+        assert_eq!(sanitized_gain(f32::NEG_INFINITY), None);
+        assert_eq!(sanitized_gain(-1.0), None);
+        assert_eq!(sanitized_gain(0.0), Some(0.0));
+        assert_eq!(sanitized_gain(0.5), Some(0.5));
+        assert_eq!(sanitized_gain(999.0), Some(crate::audio::MAX_GAIN));
+    }
+
+    /// E30 (notes coincées) : une note relâchée sous pédale reste dans
+    /// l'ensemble soutenu ; `clear()` (chemin de silence à la déconnexion)
+    /// vide tout — visuel et état soutenu — sans rien laisser sonner.
+    #[test]
+    fn clear_releases_held_and_sustained_notes() {
+        let state = NoteState::default();
+        state.press(60);
+        state.set_pedal(127);
+        state.release(60); // soutenue par la pédale
+        state.press(64);
+        assert_eq!(state.notes(), vec![60, 64]);
+        assert_eq!(state.held_notes(), vec![60, 64]);
+        state.clear();
+        assert!(state.notes().is_empty(), "aucune note ne doit rester coincée après clear");
+        assert!(!state.sustain());
+        assert_eq!(state.pedal_value(), 0);
+    }
 
     #[test]
     fn notes_span_both_bit_words() {

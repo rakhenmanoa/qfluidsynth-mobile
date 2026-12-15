@@ -43,9 +43,9 @@ ESSAI
       --test-tone [SECONDES]  joue l'instrument courant puis quitte (défaut 3 s)
 
 DIAGNOSTIC
-      --doctor              vérifie configuration, SoundFont, sortie audio,
-                            clavier et envoi CC122 ; sort en erreur si un
-                            maillon ne répond pas
+      --doctor              vérifie configuration, SoundFont, sortie audio et
+                            clavier (lecture seule, aucun message envoyé) ;
+                            sort en erreur si un maillon ne répond pas
 
 EXEMPLES
   qfluidsynth-mobile                       lance l'interface
@@ -67,30 +67,33 @@ pub fn run() -> Option<i32> {
     }
 
     // Les options d'affichage rendent la main tout de suite.
+    // Une seule passe pour -h/--help et -v/--version (aide prioritaire si
+    // les deux sont présents, comme avant).
+    let mut show_version = false;
     for arg in &args {
         match arg.as_str() {
             "-h" | "--help" => {
                 print!("{HELP}");
                 return Some(0);
             }
+            "-v" | "--version" => show_version = true,
             _ => {}
         }
     }
-    for arg in &args {
-        match arg.as_str() {
-            "-v" | "--version" => {
-                println!("qfluidsynth-mobile {}", env!("CARGO_PKG_VERSION"));
-                println!("configuration : {}", storage::config_path().display());
-                return Some(0);
-            }
-            _ => {}
-        }
+    if show_version {
+        println!("qfluidsynth-mobile {}", env!("CARGO_PKG_VERSION"));
+        println!("configuration : {}", storage::config_path().display());
+        return Some(0);
     }
 
     let mut config = storage::load();
     let mut changed = false;
     let mut tone: Option<f32> = None;
     let mut doctor = false;
+    // Envois CC122 différés : ils ne partent qu'après la sauvegarde de la
+    // configuration (E17), pour ne jamais envoyer un état non persisté.
+    let mut pending_local_control: Option<bool> = None;
+    let mut pending_restore = false;
     let mut index = 0;
 
     while index < args.len() {
@@ -166,6 +169,12 @@ pub fn run() -> Option<i32> {
             }),
             "--bank" => value(&args, &mut index).and_then(|value| {
                 let bank = parse_number::<u16>(value, "--bank")?;
+                // Banques SF2 réelles de l'usage (mélodique/rythmes/batterie)
+                // bornées au bank-select MIDI 14 bits : au-delà, le preset
+                // ne peut pas exister et l'erreur serait silencieuse.
+                if bank > 0x3FFF {
+                    return Err("banque attendue entre 0 et 16383".to_string());
+                }
                 config.settings.bank = bank;
                 changed = true;
                 Ok(())
@@ -185,11 +194,10 @@ pub fn run() -> Option<i32> {
                     )),
                 }
             }),
-            "--output" => value(&args, &mut index).and_then(|value| {
+            "--output" => value(&args, &mut index).map(|value| {
                 let name = if value == "default" { "" } else { value };
                 config.settings.output_device = name.to_string();
                 changed = true;
-                Ok(())
             }),
             "--soundfont" => value(&args, &mut index).and_then(|value| {
                 storage::validate_soundfont(value)?;
@@ -214,15 +222,8 @@ pub fn run() -> Option<i32> {
                 };
                 config.settings.local_control = enabled;
                 changed = true;
-                let port = config.settings.midi_input.clone();
-                if port.is_empty() {
-                    // Le réglage reste utile (aucun clavier à prévenir) : ce
-                    // n'est pas une erreur de commande.
-                    eprintln!("aucun clavier sélectionné : réglage enregistré, CC122 non envoyé");
-                    Ok(())
-                } else {
-                    audio::send_local_control(&port, enabled).map(|message| println!("{message}"))
-                }
+                pending_local_control = Some(enabled);
+                Ok(())
             }),
             "--restore-keyboard" => {
                 let port = config.settings.midi_input.clone();
@@ -231,13 +232,8 @@ pub fn run() -> Option<i32> {
                 } else {
                     config.settings.local_control = true;
                     changed = true;
-                    audio::send_local_control(&port, true).and_then(|message| {
-                        println!("{message}");
-                        for (param, value) in [(121u8, 0u8), (123u8, 0u8)] {
-                            println!("{}", audio::send_control_change(&port, param, value)?);
-                        }
-                        Ok(())
-                    })
+                    pending_restore = true;
+                    Ok(())
                 }
             }
             "--fx-preset" => value(&args, &mut index).and_then(|value| {
@@ -259,10 +255,12 @@ pub fn run() -> Option<i32> {
             }),
             "--test-tone" => {
                 // Durée facultative : un nombre positif juste après l'option.
+                // Bornée et finie : `inf`/`NaN`/`135e38` ne doivent pas
+                // atteindre `Duration::from_secs_f32` (panique).
                 let seconds = args
                     .get(index + 1)
                     .and_then(|next| next.parse::<f32>().ok())
-                    .filter(|seconds| *seconds > 0.0);
+                    .filter(|seconds| seconds.is_finite() && *seconds > 0.0 && *seconds <= 3600.0);
                 if seconds.is_some() {
                     index += 1;
                 }
@@ -292,6 +290,41 @@ pub fn run() -> Option<i32> {
             return Some(1);
         }
         println!("Réglages enregistrés dans {}", storage::config_path().display());
+    }
+
+    // E17 : les effets clavier partent APRÈS la persistance réussie. Si la
+    // sauvegarde a échoué, on est déjà sortis plus haut ; si l'envoi échoue,
+    // l'erreur est explicite et la configuration enregistrée reste la vérité.
+    if pending_restore {
+        let port = config.settings.midi_input.clone();
+        if !port.is_empty() {
+            let sent = audio::send_local_control(&port, true).and_then(|message| {
+                println!("{message}");
+                for (param, value) in [(121u8, 0u8), (123u8, 0u8)] {
+                    println!("{}", audio::send_control_change(&port, param, value)?);
+                }
+                Ok(())
+            });
+            if let Err(err) = sent {
+                eprintln!("erreur : {err}");
+                return Some(1);
+            }
+        }
+    } else if let Some(enabled) = pending_local_control {
+        let port = config.settings.midi_input.clone();
+        if port.is_empty() {
+            // Le réglage reste utile (aucun clavier à prévenir) : ce
+            // n'est pas une erreur de commande.
+            eprintln!("aucun clavier sélectionné : réglage enregistré, CC122 non envoyé");
+        } else {
+            match audio::send_local_control(&port, enabled) {
+                Ok(message) => println!("{message}"),
+                Err(err) => {
+                    eprintln!("erreur : {err}");
+                    return Some(1);
+                }
+            }
+        }
     }
 
     if doctor {
@@ -583,15 +616,15 @@ fn doctor_report(settings: &Settings) -> i32 {
                     println!("  clavier MIDI  : ✗ {label} : {err}");
                 }
             }
-            // L'envoi reprend l'état courant : il vérifie la chaîne sans
-            // modifier le clavier.
-            match audio::send_local_control(&settings.midi_input, settings.local_control) {
-                Ok(message) => println!("  local control : ✓ {message}"),
-                Err(err) => {
-                    problems += 1;
-                    println!("  local control : ✗ {err}");
-                }
-            }
+            // Aucun envoi ici : --doctor est un diagnostic en lecture seule.
+            // Renvoyer le CC122 courant modifierait le clavier (allumer/
+            // éteindre le local control dans son état sauvegardé), ce qui
+            // contredit le rôle d'un diagnostic.
+            println!(
+                "  local control : {} configuré (On/Off enregistré : {} ; aucun message envoyé par le diagnostic)",
+                if settings.local_control { "On" } else { "Off" },
+                if settings.local_control { "On" } else { "Off" }
+            );
         }
     }
 
@@ -630,6 +663,13 @@ fn play_test_tone(settings: &Settings, seconds: f32) -> Result<(), String> {
         "Essai sonore : banque {} instrument {} pendant {seconds} s…", 
         settings.bank, settings.program
     );
+    // Dernière garde (le parse CLI borne déjà) : une durée non finie ou
+    // négative ne doit jamais paniquer dans `from_secs_f32`.
+    let seconds = if seconds.is_finite() && seconds > 0.0 {
+        seconds.min(3600.0)
+    } else {
+        3.0
+    };
     std::thread::sleep(std::time::Duration::from_secs_f32(seconds + 0.5));
     audio.stop_preview();
     // Un flux muet mais en erreur doit se voir dans le code de sortie : la
