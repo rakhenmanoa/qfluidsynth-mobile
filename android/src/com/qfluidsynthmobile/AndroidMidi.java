@@ -190,7 +190,7 @@ public final class AndroidMidi {
         StringBuilder out = new StringBuilder();
         for (MidiDeviceInfo info : devices()) {
             try {
-                if (info.getOutputPorts().length == 0) {
+                if (info.getOutputPortCount() == 0) {
                     continue; // aucun port ne peut envoyer de MIDI vers nous
                 }
             } catch (Throwable ignored) {
@@ -250,13 +250,26 @@ public final class AndroidMidi {
         Session session = new Session();
         session.device = opened[0];
         try {
-            MidiInputPort[] inputs = session.device.getInputPorts();
-            if (inputs != null && inputs.length > 0) {
-                session.input = session.device.getInputPorts()[0];
+            int inputNumber = -1;
+            int outputNumber = -1;
+            for (MidiDeviceInfo.PortInfo port : info.getPorts()) {
+                if (port.getType() == MidiDeviceInfo.PortInfo.TYPE_INPUT && inputNumber < 0) {
+                    inputNumber = port.getPortNumber();
+                } else if (port.getType() == MidiDeviceInfo.PortInfo.TYPE_OUTPUT && outputNumber < 0) {
+                    outputNumber = port.getPortNumber();
+                }
             }
-            MidiOutputPort[] outputs = session.device.getOutputPorts();
-            if (outputs != null && outputs.length > 0) {
-                session.output = session.device.getOutputPorts()[0];
+            if (inputNumber < 0 && info.getInputPortCount() > 0) {
+                inputNumber = 0;
+            }
+            if (outputNumber < 0 && info.getOutputPortCount() > 0) {
+                outputNumber = 0;
+            }
+            if (inputNumber >= 0) {
+                session.input = session.device.openInputPort(inputNumber);
+            }
+            if (outputNumber >= 0) {
+                session.output = session.device.openOutputPort(outputNumber);
                 session.receiver = new MidiReceiver() {
                     @Override
                     public void onSend(byte[] msg, int offset, int count, long timestamp) {
@@ -472,8 +485,8 @@ public final class AndroidMidi {
             serial = info.getProperties().getInt(MidiDeviceInfo.PROPERTY_SERIAL_NUMBER, -1);
         } catch (Throwable ignored) {
         }
-        int inputPorts = info.getInputPorts().length;
-        int outputPorts = info.getOutputPorts().length;
+        int inputPorts = info.getInputPortCount();
+        int outputPorts = info.getOutputPortCount();
 
         String usbDeviceName = "";
         String usbManufacturer = "";
