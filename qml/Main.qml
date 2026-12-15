@@ -83,6 +83,13 @@ ApplicationWindow {
     readonly property var customPresets: {
         try { var p = JSON.parse(controller.custom_presets_json || "[]"); return p instanceof Array ? p : [] } catch (e) { return [] }
     }
+    // Fiche du clavier connecté pour le popup « Info » : nom, modèle,
+    // identifiant, transport, nombre de touches et fonctions. Vide tant
+    // que le bouton n'a pas été pressé (et grisé quand déconnecté).
+    readonly property var keyboardInfo: {
+        try { var p = JSON.parse(controller.keyboard_info_json || "{}"); return p instanceof Object ? p : {} } catch (e) { return {} }
+    }
+    readonly property bool hasKeyboardInfo: Object.keys(keyboardInfo).length > 0
     // Un statut qui contient de quoi alerter (échec, clavier absent) allume la
     // pastille en ambre plutôt qu'en teal.
     readonly property bool statusWarns: /✗|non détecté|impossible|échou|perdu|muet/.test(controller.status_text)
@@ -92,6 +99,11 @@ ApplicationWindow {
     readonly property int statusLifetime: 6
     readonly property string statusMessage: controller.status_text
     property bool statusVisible: statusMessage !== ""
+    // Jauge négative façon notification KDE : la bulle se vide au fil du
+    // compte à rebours, et quand la jauge atteint 0 la bulle disparaît.
+    // Un statut d'alerte ne se vide pas (pas de compte à rebours).
+    property real statusGauge: 1
+    readonly property bool statusCountdown: statusVisible && !statusWarns
 
     // start()/stop() à la main : restart() démarre le compte à rebours même
     // quand un avertissement doit rester affiché, ce qui effaçait l'alerte.
@@ -101,8 +113,14 @@ ApplicationWindow {
     function showStatus() {
         root.statusVisible = root.statusMessage !== ""
         statusTimer.stop()
-        if (root.statusVisible && !root.statusWarns)
+        statusGaugeAnim.stop()
+        if (root.statusVisible && !root.statusWarns) {
+            root.statusGauge = 1
+            statusGaugeAnim.start()
             statusTimer.start()
+        } else {
+            root.statusGauge = root.statusVisible ? 1 : 0
+        }
     }
 
     // `status_seq` appartient au contrôleur : on l'écoute via Connections.
@@ -117,6 +135,17 @@ ApplicationWindow {
         interval: root.statusLifetime * 1000
         repeat: false
         onTriggered: root.statusVisible = false
+    }
+
+    // La jauge se vide en parallèle du Timer : à 0, la bulle est masquée.
+    NumberAnimation {
+        id: statusGaugeAnim
+        target: root
+        property: "statusGauge"
+        from: 1
+        to: 0
+        duration: root.statusLifetime * 1000
+        easing.type: Easing.Linear
     }
     readonly property var playedNotes: {
         try { var p = JSON.parse(controller.notes_json || "[]"); return p instanceof Array ? p : [] } catch (e) { return [] }
@@ -811,11 +840,35 @@ ApplicationWindow {
                                 onClicked: controller.refresh_devices()
                             }
 
-                            ActionButton {
-                                text: "Connecter"
-                                primary: true
-                                enabled: midiCombo.currentValue !== "" && midiCombo.currentValue !== undefined
-                                onClicked: controller.apply_midi_input(midiCombo.currentValue)
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+
+                                ActionButton {
+                                    Layout.fillWidth: true
+                                    text: "Connecter"
+                                    primary: true
+                                    enabled: !controller.midi_connected && midiCombo.currentValue !== "" && midiCombo.currentValue !== undefined
+                                    onClicked: controller.apply_midi_input(midiCombo.currentValue)
+                                }
+
+                                ActionButton {
+                                    Layout.fillWidth: true
+                                    text: "Déconnecter"
+                                    danger: true
+                                    enabled: controller.midi_connected
+                                    onClicked: controller.disconnect_midi()
+                                }
+
+                                ActionButton {
+                                    Layout.fillWidth: true
+                                    text: "ℹ Info"
+                                    enabled: controller.midi_connected
+                                    onClicked: {
+                                        controller.request_keyboard_info()
+                                        keyboardInfoPopup.open()
+                                    }
+                                }
                             }
 
                             Rectangle {
@@ -831,6 +884,7 @@ ApplicationWindow {
                                 ColumnLayout {
                                     Layout.fillWidth: true
                                     spacing: 2
+                                    opacity: controller.midi_connected ? 1 : 0.35
 
                                     Text {
                                         text: "Local control"
@@ -850,7 +904,13 @@ ApplicationWindow {
 
                                 StyledSwitch {
                                     checked: controller.local_control
+                                    enabled: controller.midi_connected
+                                    opacity: controller.midi_connected ? 1 : 0.35
                                     onToggled: {
+                                        if (!controller.midi_connected) {
+                                            checked = controller.local_control
+                                            return
+                                        }
                                         controller.apply_local_control(checked)
                                         // Si l'envoi échoue, l'état retenu n'est pas
                                         // celui demandé : on recale l'affichage.
@@ -862,6 +922,7 @@ ApplicationWindow {
                             ActionButton {
                                 Layout.fillWidth: true
                                 text: "Rétablir le clavier (Local On)"
+                                enabled: controller.midi_connected
                                 onClicked: controller.restore_keyboard()
                             }
 
@@ -1482,34 +1543,172 @@ ApplicationWindow {
         Rectangle {
             Layout.fillWidth: true
             visible: root.statusVisible
-            implicitHeight: statusRow.implicitHeight + 16
+            implicitHeight: bubbleColumn.implicitHeight + 16
             radius: 14
             color: root.surfaceAlt
             border.width: 1
             border.color: root.border
+            clip: true
 
-            RowLayout {
-                id: statusRow
+            ColumnLayout {
+                id: bubbleColumn
                 anchors.fill: parent
-                anchors.leftMargin: 14
-                anchors.rightMargin: 14
-                spacing: 10
+                spacing: 0
 
-                Rectangle {
-                    width: 7
-                    height: 7
-                    radius: 4
-                    color: root.statusWarns ? root.warning : root.accent
+                RowLayout {
+                    id: statusRow
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 14
+                    Layout.rightMargin: 14
+                    Layout.topMargin: 8
+                    spacing: 10
+
+                    Rectangle {
+                        width: 7
+                        height: 7
+                        radius: 4
+                        color: root.statusWarns ? root.warning : root.accent
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: controller.status_text
+                        color: root.statusWarns ? root.warning : root.muted
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                        maximumLineCount: 2
+                        elide: Text.ElideRight
+                    }
                 }
+
+                // Jauge négative façon notification KDE : elle se vide de
+                // droite à gauche ; à 0, le Timer masque la bulle.
+                Item {
+                    visible: root.statusCountdown
+                    Layout.fillWidth: true
+                    height: 12
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        anchors.bottomMargin: 4
+                        height: 2
+                        radius: 1
+                        color: root.border
+                    }
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.bottom: parent.bottom
+                        anchors.bottomMargin: 4
+                        width: parent.width * Math.max(0, Math.min(1, root.statusGauge))
+                        height: 2
+                        radius: 1
+                        color: root.statusWarns ? root.warning : root.accent
+                        Behavior on width { NumberAnimation { duration: 50 } }
+                    }
+                }
+            }
+        }
+    }
+
+    // Popup « Info » du clavier : fiche complète (nom, modèle,
+    // identifiant, transport, nombre de touches, fonctions utilisées).
+    // Grisé via le bouton quand déconnecté ; le contenu est interrogé
+    // au moment de l'ouverture.
+    Popup {
+        id: keyboardInfoPopup
+
+        anchors.centerIn: parent
+        width: Math.min(root.width - 40, 400)
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        padding: 0
+
+        background: Rectangle {
+            radius: 18
+            color: root.surface
+            border.width: 1
+            border.color: root.border
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 0
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.margins: 18
+                spacing: 10
 
                 Text {
                     Layout.fillWidth: true
-                    text: controller.status_text
-                    color: root.statusWarns ? root.warning : root.muted
-                    font.pixelSize: 11
-                    wrapMode: Text.WordWrap
-                    maximumLineCount: 2
-                    elide: Text.ElideRight
+                    text: "Informations du clavier"
+                    color: root.text
+                    font.pixelSize: 17
+                    font.bold: true
+                }
+
+                Repeater {
+                    model: [
+                        { label: "Nom", value: root.keyboardInfo.name || "—" },
+                        { label: "Modèle", value: root.keyboardInfo.model || "—" },
+                        { label: "Identifiant ALSA", value: root.keyboardInfo.id || "—" },
+                        { label: "Transport", value: root.keyboardInfo.transport || "—" },
+                        { label: "Touches", value: root.keyboardInfo.keys || "—" },
+                        { label: "Réponse SysEx Yamaha", value: root.keyboardInfo.sysex ? "Oui (Device Inquiry)" : "Non" }
+                    ]
+                    delegate: RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        Text {
+                            text: modelData.label
+                            color: root.muted
+                            font.pixelSize: 12
+                            Layout.preferredWidth: 130
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: modelData.value
+                            color: root.text
+                            font.pixelSize: 13
+                            wrapMode: Text.WordWrap
+                        }
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: 1
+                    color: root.border
+                }
+
+                Text {
+                    text: "Fonctions utilisées par l'application"
+                    color: root.text
+                    font.pixelSize: 14
+                    font.bold: true
+                }
+
+                Repeater {
+                    model: root.keyboardInfo.functions || []
+                    delegate: Text {
+                        Layout.fillWidth: true
+                        text: "• " + modelData
+                        color: root.muted
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+                }
+
+                ActionButton {
+                    Layout.fillWidth: true
+                    text: "Fermer"
+                    primary: true
+                    onClicked: keyboardInfoPopup.close()
                 }
             }
         }

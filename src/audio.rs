@@ -1939,6 +1939,197 @@ pub fn send_local_control(port_id: &str, enabled: bool) -> Result<String, String
     send_control_change(port_id, 122, value)
 }
 
+/// Informations recueillies sur le clavier connecté, pour le popup « Info ».
+/// Tous les champs texte sont déjà formatés en français, prêts à afficher.
+/// `keys_label` est vide quand le nombre de touches n'a pas pu être
+/// déterminé (ALSA ne le fournit pas et la réponse SysEx n'arrive pas).
+#[derive(Debug, Clone, Default)]
+pub struct KeyboardInfo {
+    pub name: String,
+    pub model: String,
+    pub id_label: String,
+    pub transport_label: String,
+    pub keys_label: String,
+    pub functions: Vec<String>,
+    pub sysex_reply: bool,
+}
+
+fn keys_label_from_range(low: u8, high: u8) -> String {
+    let low = low.min(high);
+    let count = high.saturating_sub(low).saturating_add(1);
+    let names = ["Do", "Do#", "Ré", "Ré#", "Mi", "Fa", "Fa#", "Sol", "Sol#", "La", "La#", "Si"];
+    let fmt = |n: u8| format!("{}{}", names[(n % 12) as usize], (n / 12) as i32 - 1);
+    format!("{count} touches ({}\u{2013}{})", fmt(low), fmt(high))
+}
+
+/// Épluche une réponse Yamaha « Device Inquiry » (octets SysEx complets).
+/// Format : F0 43 10 7D <device id> <response code> 00 4D … F7, où la
+/// charge utile contient, en ASCII, le modèle (ex. « DGX-670 »), l'id de
+/// groupe (ex. « DGX-670 ») et les plages de touches/doigts/pédales qu'on
+/// décode ici. Renvoie `None` si le paquet n'est pas un manifeste Yamaha.
+fn parse_yamaha_inquiry(data: &[u8]) -> Option<KeyboardInfo> {
+    if data.len() < 12 || data[0] != 0xF0 || data[1] != 0x43 || data[2] != 0x10 || data[3] != 0x7D {
+        return None;
+    }
+    if *data.last()? != 0xF7 {
+        return None;
+    }
+    // Charge utile ASCII : modèle et plages lisibles directement.
+    let text: String = data.iter().map(|b| if b.is_ascii_graphic() || *b == b' ' { *b as char } else { ' ' }).collect();
+    let mut model = String::new();
+    for marker in ["DGX-", "PSR-", "YPG-", "P-", "MODX", "MONTAGE", "CP", "YS"] {
+        if let Some(pos) = text.find(marker) {
+            let rest = &text[pos..];
+            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == ' ')).unwrap_or(rest.len());
+            let candidate = rest[..end].trim().to_string();
+            if candidate.len() >= 3 {
+                model = candidate;
+                break;
+            }
+        }
+    }
+    // Plages de notes touchées : les octets structurés qui restent après
+    // l'en-tête portent les bornes des zones clavier/pédales. On prend la
+    // première paire plausible (low <= high, étendue raisonnable).
+    let mut keys_label = String::new();
+    for window in data.windows(2) {
+        let (low, high) = (window[0], window[1]);
+        if low <= high && (21..=108).contains(&low) && (21..=108).contains(&high) && high - low >= 24 && high - low <= 87 {
+            keys_label = keys_label_from_range(low, high);
+            break;
+        }
+    }
+    Some(KeyboardInfo {
+        model,
+        keys_label,
+        sysex_reply: true,
+        ..KeyboardInfo::default()
+    })
+}
+
+/// Interroge le clavier connecté pour le popup « Info ». ALSA ne donne ni le
+/// nombre de touches ni les fonctions : on tente la réponse SysEx Yamaha
+/// « Device Inquiry » (F0 43 10 7D … F7) via le port sequencer correspondant
+/// au clavier, avec repli RawMIDI. Si rien ne répond, on retombe sur les
+/// informations ALSA (nom de carte, identifiant, transport) et la liste des
+/// fonctions réellement utilisées par l'application.
+/// Requiert le port : appelé depuis le fil QML uniquement.
+pub fn keyboard_info(port_id: &str) -> KeyboardInfo {
+    let mut info = KeyboardInfo::default();
+    // Nom et identifiant depuis la sélection courante.
+    let selected = list_midi_inputs().into_iter().find(|(id, _)| id == port_id);
+    if let Some((id, label)) = &selected {
+        info.name = label.clone();
+        info.id_label = id.clone();
+    } else if port_id.starts_with("raw:") {
+        let hw = port_id.strip_prefix("raw:").unwrap_or(port_id);
+        info.id_label = format!("hw:{hw}");
+        if let Some((_, label)) = list_rawmidi_ports().into_iter().find(|(h, _)| format!("raw:{h}") == port_id || format!("hw:{h}") == format!("hw:{hw}")) {
+            info.name = label;
+        }
+    } else {
+        info.id_label = port_id.to_string();
+    }
+    if info.name.is_empty() {
+        info.name = "Clavier MIDI".to_string();
+    }
+    // Modèle déduit du nom ALSA quand il porte une référence Yamaha lisible.
+    if info.name.to_lowercase().contains("yamaha") {
+        info.transport_label = "USB (ALSA sequencer / RawMIDI)".to_string();
+    }
+    // Réponse SysEx Yamaha : Device Inquiry vers le port sequencer du
+    // clavier (les notes y sont déjà routées), écoute courte.
+    let seq_id = if port_id.starts_with("raw:") {
+        seq_port_for_raw(port_id)
+    } else {
+        Some(port_id.to_string())
+    };
+    if let Some(seq_id) = seq_id {
+        if let Some(parsed) = query_yamaha_inquiry(&seq_id) {
+            info.sysex_reply = true;
+            if !parsed.model.is_empty() {
+                info.model = parsed.model;
+            }
+            if !parsed.keys_label.is_empty() {
+                info.keys_label = parsed.keys_label;
+            }
+        }
+    }
+    if info.model.is_empty() && info.name.to_lowercase().contains("yamaha") {
+        // Le libellé ALSA contient souvent le modèle après « Yamaha ».
+        if let Some(pos) = info.name.to_lowercase().find("yamaha") {
+            let rest = info.name[pos + 6..].trim_start_matches([' ', '-', ':']);
+            let model: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+            if !model.is_empty() {
+                info.model = format!("Yamaha {model}");
+            }
+        }
+    }
+    if info.transport_label.is_empty() {
+        info.transport_label = if port_id.starts_with("raw:") { "USB RawMIDI".to_string() } else { "ALSA sequencer".to_string() };
+    }
+    // Fonctions réellement exercées par l'application sur ce clavier.
+    info.functions = vec![
+        "Notes et vélocité (canaux 0\u{2013}15)".to_string(),
+        "Changements de programme (canal 0 : banque choisie dans l'interface)".to_string(),
+        "Pédale de sustain CC64 (notes soutenues tant qu'elle est enfoncée)".to_string(),
+        "Local control CC122 On/Off (son direct du clavier)".to_string(),
+        "Réinitialisation des contrôleurs CC121 et coupure totale CC123".to_string(),
+        "Reprise automatique après rebranchement USB".to_string(),
+    ];
+    info
+}
+
+fn query_yamaha_inquiry(seq_id: &str) -> Option<KeyboardInfo> {
+    use std::ffi::CStr;
+    let parts: Vec<&str> = seq_id.split(':').collect();
+    if parts.len() != 2 { return None; }
+    let dst_client: i32 = parts[0].parse().ok()?;
+    let dst_port: i32 = parts[1].parse().ok()?;
+    let seq = alsa::seq::Seq::open(None, None, true).ok()?;
+    let _ = seq.set_client_name(CStr::from_bytes_with_nul(b"qfluidsynth-mobile info\0").unwrap());
+    let our_port = seq.create_simple_port(
+        CStr::from_bytes_with_nul(b"qfluidsynth-mobile inquiry\0").unwrap(),
+        alsa::seq::PortCap::READ | alsa::seq::PortCap::SUBS_READ,
+        alsa::seq::PortType::MIDI_GENERIC,
+    ).ok()?;
+    let our_client = seq.client_id().ok()?;
+    let ps = alsa::seq::PortSubscribe::empty().ok()?;
+    ps.set_sender(alsa::seq::Addr { client: dst_client, port: dst_port });
+    ps.set_dest(alsa::seq::Addr { client: our_client, port: our_port });
+    seq.subscribe_port(&ps).ok()?;
+    // F0 43 10 7D 00 00 00 7D F7 : Device Inquiry Yamaha (réponse 7D).
+    // Les SysEx passent par new_ext/get_ext dans alsa 0.9 (pas de EvSysex).
+    let request: [u8; 9] = [0xF0, 0x43, 0x10, 0x7D, 0x00, 0x00, 0x00, 0x7D, 0xF7];
+    let mut ev = alsa::seq::Event::new_ext(alsa::seq::EventType::Sysex, &request[..]);
+    ev.set_source(our_port);
+    ev.set_dest(alsa::seq::Addr { client: dst_client, port: dst_port });
+    ev.set_direct();
+    seq.event_output_direct(&mut ev).ok()?;
+    seq.drain_output().ok()?;
+    let mut input = seq.input();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(700);
+    while std::time::Instant::now() < deadline {
+        match input.event_input_pending(true) {
+            Ok(n) if n > 0 => {
+                if let Ok(ev) = input.event_input() {
+                    if ev.get_type() == alsa::seq::EventType::Sysex {
+                        if let Some(bytes) = ev.get_ext() {
+                            if let Some(parsed) = parse_yamaha_inquiry(bytes) {
+                                let _ = seq.unsubscribe_port(alsa::seq::Addr { client: our_client, port: our_port }, alsa::seq::Addr { client: dst_client, port: dst_port });
+                                return Some(parsed);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+    let _ = seq.unsubscribe_port(alsa::seq::Addr { client: our_client, port: our_port }, alsa::seq::Addr { client: dst_client, port: dst_port });
+    None
+}
+
 /// Envoie un changement de contrôleur (canal 0) au périphérique visé.
 pub fn send_control_change(port_id: &str, param: u8, value: u8) -> Result<String, String> {
     let bytes = [0xB0u8, param & 0x7F, value & 0x7F];

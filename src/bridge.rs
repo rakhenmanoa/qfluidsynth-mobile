@@ -22,6 +22,8 @@ pub mod qobject {
         #[qproperty(bool, local_control)]
         #[qproperty(i32, active_soundfont)]
         #[qproperty(QString, midi_input)]
+        #[qproperty(bool, midi_connected)]
+        #[qproperty(QString, keyboard_info_json)]
         #[qproperty(QString, output_devices_json)]
         #[qproperty(QString, midi_inputs_json)]
         #[qproperty(QString, soundfonts_json)]
@@ -81,6 +83,12 @@ pub mod qobject {
 
         #[qinvokable]
         fn apply_midi_input(self: Pin<&mut MidiController>, id: &QString);
+
+        #[qinvokable]
+        fn disconnect_midi(self: Pin<&mut MidiController>);
+
+        #[qinvokable]
+        fn request_keyboard_info(self: Pin<&mut MidiController>);
 
         #[qinvokable]
         fn refresh_devices(self: Pin<&mut MidiController>);
@@ -387,6 +395,12 @@ pub struct MidiControllerRust {
     local_control: bool,
     active_soundfont: i32,
     midi_input: QString,
+    /// Vrai tant que le fil de lecture MIDI tourne : pilote le grisement
+    /// des boutons Connecter / Déconnecter et du Local control. Distinct
+    /// de `midi_input`, qui reste le clavier sélectionné même déconnecté.
+    midi_connected: bool,
+    /// Fiche du clavier connecté pour le popup « Info » (JSON sérialisé).
+    keyboard_info_json: QString,
     output_devices_json: QString,
     midi_inputs_json: QString,
     soundfonts_json: QString,
@@ -422,6 +436,9 @@ pub struct MidiControllerRust {
     commands: crate::audio::CommandSender,
     midi_stop: Option<Arc<AtomicBool>>,
     midi_thread: Option<std::thread::JoinHandle<()>>,
+    /// Déconnexion demandée par l'utilisateur : tant qu'elle dure, le
+    /// rebranchement automatique ne rallume pas l'entrée.
+    user_disconnected: bool,
     started: Arc<AtomicBool>,
     /// Levé par l'observateur du séquenceur ALSA au branchement/débranchement
     /// d'un périphérique MIDI.
@@ -487,6 +504,8 @@ impl Default for MidiControllerRust {
             local_control: config.settings.local_control,
             active_soundfont: config.settings.active_soundfont as i32,
             midi_input: QString::from(&config.settings.midi_input),
+            midi_connected: false,
+            keyboard_info_json: QString::from(""),
             output_devices_json: QString::from("[]"),
             midi_inputs_json: QString::from("[]"),
             soundfonts_json: QString::from(&serde_json::to_string(&config.settings.soundfonts).unwrap_or_else(|_| "[]".to_string())),
@@ -519,6 +538,7 @@ impl Default for MidiControllerRust {
             commands: crate::audio::CommandSender::default(),
             midi_stop: None,
             midi_thread: None,
+            user_disconnected: false,
             started: Arc::new(AtomicBool::new(false)),
             devices_changed: Arc::new(AtomicBool::new(false)),
             last_midi_inputs: Vec::new(),
@@ -885,6 +905,11 @@ impl qobject::MidiController {
     /// Retrouve le clavier sélectionné après un rebranchement : son
     /// identifiant ALSA change, son libellé non.
     fn reconnect_midi_input(mut self: Pin<&mut Self>) {
+        // Une déconnexion explicite ne se réarme pas toute seule au
+        // rebranchement du périphérique.
+        if self.rust().user_disconnected {
+            return;
+        }
         let current = self.rust().settings.midi_input.clone();
         if current.is_empty() {
             return;
@@ -904,9 +929,14 @@ impl qobject::MidiController {
                 self.as_mut()
                     .set_status(QString::from(&format!("Clavier rebranché : {label}")));
             }
-            None => self.as_mut().set_status(QString::from(
-                "Clavier débranché — rebranchez-le, il sera repris automatiquement.",
-            )),
+            None => {
+                // Le fil de lecture mourra de lui-même (plus de port) : on
+                // reflète l'absence dès maintenant pour griser les boutons.
+                self.as_mut().set_midi_connected(false);
+                self.as_mut().set_status(QString::from(
+                    "Clavier débranché — rebranchez-le, il sera repris automatiquement.",
+                ));
+            }
         }
     }
 
@@ -1184,6 +1214,9 @@ impl qobject::MidiController {
     }
 
     pub fn apply_midi_input(mut self: Pin<&mut Self>, id: &QString) {
+        // (Re)connexion explicite : on lève la suspension du rebranchement
+        // automatique.
+        self.as_mut().rust_mut().user_disconnected = false;
         // Stop previous thread.
         if let Some(stop) = self.as_mut().rust_mut().midi_stop.take() {
             stop.store(true, Ordering::SeqCst);
@@ -1331,7 +1364,10 @@ impl qobject::MidiController {
                 });
                 self.as_mut().rust_mut().midi_stop = Some(stop);
                 self.as_mut().rust_mut().midi_thread = Some(handle);
+                self.as_mut().set_midi_connected(true);
             }
+        } else {
+            self.as_mut().set_midi_connected(false);
         }
         self.as_mut().persist();
         if !id.is_empty() {
@@ -1341,6 +1377,51 @@ impl qobject::MidiController {
                 Err(err) => self.as_mut().set_status(QString::from(&err)),
             }
         }
+    }
+
+    /// Interroge le clavier connecté et publie sa fiche pour le popup
+    /// « Info » : nom, modèle, identifiant, transport, nombre de touches
+    /// (quand la réponse SysEx Yamaha le fournit) et fonctions utilisées.
+    /// Refusé hors connexion : le bouton « Info » est déjà grisé, ceci est
+    /// la garde côté Rust.
+    pub fn request_keyboard_info(mut self: Pin<&mut Self>) {
+        if !self.rust().midi_connected {
+            return;
+        }
+        let port = self.rust().settings.midi_input.clone();
+        if port.is_empty() {
+            return;
+        }
+        let info = crate::audio::keyboard_info(&port);
+        let json = serde_json::json!({
+            "name": info.name,
+            "model": if info.model.is_empty() { serde_json::Value::String("Non communiqué par le clavier".to_string()) } else { serde_json::Value::String(info.model) },
+            "id": info.id_label,
+            "transport": info.transport_label,
+            "keys": if info.keys_label.is_empty() { "Non communiqué (ALSA ne le fournit pas et aucune réponse SysEx)".to_string() } else { info.keys_label },
+            "sysex": info.sysex_reply,
+            "functions": info.functions,
+        });
+        self.as_mut().set_keyboard_info_json(QString::from(
+            &serde_json::to_string(&json).unwrap_or_else(|_| "{}".to_string()),
+        ));
+    }
+
+    /// Arrête le fil de lecture MIDI sans oublier le clavier sélectionné :
+    /// « Connecter » pourra le reprendre, et le Local control se fige
+    /// (grisé) tant qu'aucune entrée n'est active.
+    pub fn disconnect_midi(mut self: Pin<&mut Self>) {
+        if let Some(stop) = self.as_mut().rust_mut().midi_stop.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if let Some(handle) = self.as_mut().rust_mut().midi_thread.take() {
+            let _ = handle.join();
+        }
+        self.as_mut().rust_mut().notes.clear();
+        self.as_mut().rust_mut().user_disconnected = true;
+        self.as_mut().set_midi_connected(false);
+        self.as_mut()
+            .set_status(QString::from("Clavier déconnecté."));
     }
 
     pub fn refresh_devices(mut self: Pin<&mut Self>) {
