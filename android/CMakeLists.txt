@@ -53,8 +53,23 @@ add_custom_command(
 # n'est pas recompilé ici (HEADER_FILE_ONLY, seule la bibliothèque Rust le
 # compile) — pour que le scan le voie et déploie ses plugins.
 qt_add_executable(qfluidsynth_mobile "${CMAKE_SOURCE_DIR}/../android_main.cpp")
-target_sources(qfluidsynth_mobile PRIVATE "${CMAKE_SOURCE_DIR}/../qml/Main.qml")
-set_source_files_properties("${CMAKE_SOURCE_DIR}/../qml/Main.qml" PROPERTIES HEADER_FILE_ONLY ON)
+# Le QML est chargé à l'exécution depuis un qrc compilé côté Rust ; CMake ne
+# voit donc aucun QML dans les sources de la cible et le scan d'imports
+# d'androiddeployqt ne déploie pas les plugins d'import QtQuick.Layouts,
+# QtQuick.Dialogs et QtQuick.Controls.Basic. On force leur déploiement en
+# déclarant le module QML sur l'exécutable (sans ajouter de source QML ici,
+# pour ne pas créer de seconde ressource qrc en conflit avec celle du .so).
+qt_add_qml_module(qfluidsynth_mobile
+    URI com.qfluidsynthmobile
+    VERSION 1.0
+    NO_PLUGIN
+)
+# Complément : dépendances de déploiement explicites (chemins relatifs à la
+# racine d'installation Qt Android), pour garantir la présence des plugins
+# d'import même si le scan reste muet.
+set_target_properties(qfluidsynth_mobile PROPERTIES
+    QT_ANDROID_EXTRA_PLUGINS "${QT_ANDROID_QML_IMPORT_PATH}"
+)
 add_custom_target(qfluidsynth_rust DEPENDS "${RUST_LIB}")
 add_dependencies(qfluidsynth_mobile qfluidsynth_rust)
 
