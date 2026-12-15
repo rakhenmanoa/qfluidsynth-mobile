@@ -36,11 +36,13 @@ esac
 
 TOOLCHAIN="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
 CLANG="$TOOLCHAIN/${TOOL_PREFIX}26-clang"
+CLANGXX="$TOOLCHAIN/${TOOL_PREFIX}26-clang++"
 AR="$TOOLCHAIN/llvm-ar"
 if [ ! -x "$CLANG" ]; then
   echo "Compilateur NDK introuvable : $CLANG" >&2
   exit 1
 fi
+export PATH="$TOOLCHAIN:$PATH"
 
 export QMAKE="$QT_ANDROID/bin/qmake"
 if [ ! -x "$QMAKE" ]; then
@@ -51,11 +53,14 @@ fi
 # Variables lues par cc / oboe-sys / cpal côté Cargo.
 UPPER="$(echo "$RUST_TARGET" | tr '-' '_' | tr '[:lower:]' '[:upper:]')"
 export "CARGO_TARGET_${UPPER}_LINKER=$CLANG"
+SYSROOT="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
 export "CC_${RUST_TARGET//-/_}=$CLANG"
+export "CXX_${RUST_TARGET//-/_}=$CLANGXX"
 export "AR_${RUST_TARGET//-/_}=$AR"
 export "RANLIB_${RUST_TARGET//-/_}=$TOOLCHAIN/llvm-ranlib"
-export "CFLAGS_${RUST_TARGET//-/_}=--sysroot=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
-export "BINDGEN_EXTRA_CLANG_ARGS=--sysroot=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+export "CFLAGS_${RUST_TARGET//-/_}=--sysroot=$SYSROOT"
+export "CXXFLAGS_${RUST_TARGET//-/_}=--sysroot=$SYSROOT"
+export "BINDGEN_EXTRA_CLANG_ARGS=--sysroot=$SYSROOT"
 
 QT_CMAKE="$QT_ANDROID/bin/qt-cmake"
 if [ ! -x "$QT_CMAKE" ]; then
