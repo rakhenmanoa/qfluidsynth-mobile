@@ -40,9 +40,27 @@ pub fn prepare_pipewire_latency(settings: &storage::Settings) {
 #[cfg(feature = "android-port")]
 pub fn prepare_pipewire_latency(_settings: &storage::Settings) {}
 
+// Initialiseurs générés par cxx-qt-build. Dans un binaire simple, leurs
+// constructeurs statiques suffisent ; depuis une bibliothèque (rlib liée par
+// le binaire ou la bibliothèque partagée Android), les objets C++ ne sont
+// tirés de l'archive que si un symbole Rust les référence. On les appelle
+// donc explicitement au démarrage.
+extern "C" {
+    fn cxx_qt_init_crate_qfluidsynth_mobile();
+    fn cxx_qt_init_qml_module_com_qfluidsynthmobile();
+}
+
+fn init_cxx_qt() {
+    unsafe {
+        cxx_qt_init_qml_module_com_qfluidsynthmobile();
+        cxx_qt_init_crate_qfluidsynth_mobile();
+    }
+}
+
 /// Démarre l'application Qt/QML (sans la CLI, réservée au bureau). Appelé
 /// par le binaire Linux et par l'entrée native Android.
 pub fn run_gui() -> i32 {
+    init_cxx_qt();
     audio::filter_alsa_noise();
     audio::silence_fluidsynth_sdl_warning();
     prepare_pipewire_latency(&storage::load().settings);

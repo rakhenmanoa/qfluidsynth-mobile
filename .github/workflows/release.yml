@@ -87,16 +87,21 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: SDK Android
-        uses: android-actions/setup-android@v3
-
       - name: NDK et plateforme Android
         run: |
-          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
-          NDK_DIR="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$SDK"
+          export ANDROID_HOME="$SDK"
+          SDKMAN="$(command -v sdkmanager || find "$SDK/cmdline-tools" -name sdkmanager -type f | sort | tail -n 1)"
+          echo "sdkmanager : $SDKMAN"
+          yes | "$SDKMAN" --licenses >/dev/null || true
+          "$SDKMAN" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          NDK_DIR="$SDK/ndk/27.2.12479018"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
-          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
 
       - name: Outils Rust + cible Android
         uses: dtolnay/rust-toolchain@stable
