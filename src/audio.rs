@@ -3,6 +3,7 @@
 //! Défauts alignés sur : `PIPEWIRE_LATENCY=128/48000 pw-jack fluidsynth
 //! -g 5 -a jack -j -m alsa_seq -o midi.autoconnect=1 -r 48000 -R 0 -C 0`.
 
+#[cfg(not(feature = "android-port"))]
 use std::io::Write as _;
 
 pub const DEFAULT_GAIN: f32 = 5.0;
@@ -563,6 +564,7 @@ pub fn list_soundfont_presets(path: &str) -> Vec<Sf2Preset> {
 /// tout passer — Qt, FluidSynth, nos propres messages — sauf les lignes
 /// `ALSA lib`.
 /// `QFLUIDSYNTH_ALSA_LOGS=1` les rétablit pour le diagnostic matériel.
+#[cfg(not(feature = "android-port"))]
 pub fn filter_alsa_noise() {
     if std::env::var_os("QFLUIDSYNTH_ALSA_LOGS").is_some() {
         return;
@@ -650,6 +652,7 @@ pub fn list_output_devices() -> Vec<String> {
     host.output_devices().map(|it| it.map(|d| d.name().unwrap_or_default()).collect()).unwrap_or_default()
 }
 
+#[cfg(not(feature = "android-port"))]
 pub fn list_midi_inputs() -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (hw, label) in list_rawmidi_ports() {
@@ -686,6 +689,7 @@ pub fn list_midi_inputs() -> Vec<(String, String)> {
 ///
 /// Le fil vit aussi longtemps que l'application : la lecture ALSA est
 /// bloquante (c'est le seul mode où les annonces arrivent réellement).
+#[cfg(not(feature = "android-port"))]
 pub fn watch_device_changes(changed: Arc<std::sync::atomic::AtomicBool>) {
     use alsa::seq::{Addr, EventType, PortCap, PortSubscribe, PortType, Seq};
     let seq = match Seq::open(None, None, true) {
@@ -746,6 +750,7 @@ pub fn watch_device_changes(changed: Arc<std::sync::atomic::AtomicBool>) {
 }
 
 /// Ports RawMIDI matériels (`hw:N,0,0`) avec nom de carte (ex. Yamaha).
+#[cfg(not(feature = "android-port"))]
 pub fn list_rawmidi_ports() -> Vec<(String, String)> {
     let mut out = Vec::new();
     for card_idx in 0..8u32 {
@@ -772,6 +777,7 @@ pub enum LocalControlTarget {
     Raw { hw: String, label: String },
 }
 
+#[cfg(not(feature = "android-port"))]
 pub fn resolve_local_control_target(port_id: &str) -> Result<LocalControlTarget, String> {
     if let Some(hw) = port_id.strip_prefix("raw:") {
         let hw = hw.strip_prefix("hw:").unwrap_or(hw).to_string();
@@ -793,12 +799,14 @@ pub fn resolve_local_control_target(port_id: &str) -> Result<LocalControlTarget,
     Ok(LocalControlTarget::Seq { client: client_id, port: dest_port, label: format!("{client_name} ({client_id}:{dest_port})") })
 }
 
+#[cfg(not(feature = "android-port"))]
 fn validate_hw_port(hw: &str) -> Result<(), String> {
     let card: i32 = hw.split(',').next().ok_or_else(|| "Port RawMIDI invalide".to_string())?.parse().map_err(|_| "Port RawMIDI invalide".to_string())?;
     if !(0..16).contains(&card) { return Err("Port RawMIDI invalide".to_string()); }
     Ok(())
 }
 
+#[cfg(not(feature = "android-port"))]
 fn send_via_rawmidi(hw: &str, bytes: &[u8; 3]) -> Result<(), String> {
     let name = format!("hw:{hw}");
     let raw = alsa::rawmidi::Rawmidi::new(&name, alsa::Direction::Playback, false).map_err(|e| format!("Impossible d'ouvrir {name} : {e}"))?;
@@ -807,6 +815,7 @@ fn send_via_rawmidi(hw: &str, bytes: &[u8; 3]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(feature = "android-port"))]
 fn send_via_amidi(hw: &str, bytes: &[u8; 3]) -> Result<(), String> {
     let hex = format!("{:02X} {:02X} {:02X}", bytes[0], bytes[1], bytes[2]);
     let port = format!("hw:{hw}");
@@ -839,6 +848,7 @@ fn send_via_amidi(hw: &str, bytes: &[u8; 3]) -> Result<(), String> {
     if output.status.success() { Ok(()) } else { let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string(); Err(format!("amidi -p {port} -S \"{hex}\" a échoué ({}) : {stderr}", output.status)) }
 }
 
+#[cfg(not(feature = "android-port"))]
 fn raw_fallback_for_seq_client(_client: i32, bytes: &[u8; 3]) -> Result<String, String> {
     // Repli sur les ports RawMIDI *réellement détectés* (jamais un numéro de
     // carte deviné depuis l'id sequencer, sans rapport avec le bus ALSA).
@@ -866,6 +876,7 @@ fn raw_fallback_for_seq_client(_client: i32, bytes: &[u8; 3]) -> Result<String, 
 /// (`client:port`) portant les notes. L'appairage se fait sur le nom de
 /// carte/clavier (ex. « Yamaha … » présent des deux côtés) ; `None` si aucun
 /// port sequencer ne correspond, auquel cas les notes ne sont pas routées.
+#[cfg(not(feature = "android-port"))]
 pub fn seq_port_for_raw(hw: &str) -> Option<String> {
     let hw = hw.strip_prefix("raw:").unwrap_or(hw).strip_prefix("hw:").unwrap_or(hw);
     let label = list_rawmidi_ports().into_iter().find(|(h, _)| h == hw).map(|(_, l)| l)?;
@@ -891,6 +902,7 @@ pub fn seq_port_for_raw(hw: &str) -> Option<String> {
     fallback
 }
 
+#[cfg(not(feature = "android-port"))]
 fn send_cc_via_seq(client: i32, port: i32, param: u8, value: u8) -> Result<(), String> {
     let seq = alsa::seq::Seq::open(None, None, true).map_err(|e| format!("Impossible d'ouvrir le séquenceur ALSA : {e}"))?;
     let _ = seq.set_client_name(c"qfluidsynth-mobile");
@@ -909,6 +921,7 @@ fn send_cc_via_seq(client: i32, port: i32, param: u8, value: u8) -> Result<(), S
     result
 }
 
+#[cfg(not(feature = "android-port"))]
 pub fn describe_yamaha_port() -> String {
     let raws = list_rawmidi_ports();
     if raws.is_empty() { return "Yamaha non détecté (aucun port RawMIDI, amidi -l vide) — branchez le clavier USB puis Rafraîchir.".to_string(); }
@@ -1187,6 +1200,7 @@ pub static PIPEWIRE_LATENCY_OWNS_ENV: std::sync::atomic::AtomicBool =
 
 /// Met à jour `PIPEWIRE_LATENCY` d'après la configuration audio, si
 /// l'application en est propriétaire.
+#[cfg(not(feature = "android-port"))]
 pub fn sync_pipewire_latency(config: AudioConfig) {
     if !PIPEWIRE_LATENCY_OWNS_ENV.load(std::sync::atomic::Ordering::Relaxed) {
         return;
@@ -2058,6 +2072,7 @@ mod fx_tests {
 
 }
 
+#[cfg(not(feature = "android-port"))]
 pub fn send_local_control(port_id: &str, enabled: bool) -> Result<String, String> {
     let value: u8 = if enabled { 0x7F } else { 0x00 };
     send_control_change(port_id, 122, value)
@@ -2094,6 +2109,7 @@ pub struct KeyboardInfo {
     pub midi_seq_port: String,
 }
 
+#[cfg(not(feature = "android-port"))]
 fn read_sysfs(path: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(path)
         .ok()
@@ -2101,6 +2117,7 @@ fn read_sysfs(path: &std::path::Path) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+#[cfg(not(feature = "android-port"))]
 fn compact_name(text: &str) -> String {
     text.chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -2108,16 +2125,19 @@ fn compact_name(text: &str) -> String {
         .collect()
 }
 
+#[cfg(not(feature = "android-port"))]
 fn names_overlap(a: &str, b: &str) -> bool {
     a.len() >= 4 && b.len() >= 4 && (a.contains(b) || b.contains(a))
 }
 
+#[cfg(not(feature = "android-port"))]
 fn parse_raw_card(port_id: &str) -> Option<u32> {
     let hw = port_id.strip_prefix("raw:").unwrap_or(port_id);
     let hw = hw.strip_prefix("hw:").unwrap_or(hw);
     hw.split(',').next()?.parse().ok()
 }
 
+#[cfg(not(feature = "android-port"))]
 fn parse_seq_port(port_id: &str) -> Option<(i32, i32)> {
     let parts: Vec<&str> = port_id.split(':').collect();
     if parts.len() != 2 {
@@ -2126,6 +2146,7 @@ fn parse_seq_port(port_id: &str) -> Option<(i32, i32)> {
     Some((parts[0].parse().ok()?, parts[1].parse().ok()?))
 }
 
+#[cfg(not(feature = "android-port"))]
 fn seq_client_name_for(port_id: &str) -> Option<String> {
     let (client_id, _) = parse_seq_port(port_id)?;
     let seq = alsa::seq::Seq::open(None, None, true).ok()?;
@@ -2139,6 +2160,7 @@ fn seq_client_name_for(port_id: &str) -> Option<String> {
 }
 
 /// Détaille un port du séquenceur ALSA : client, port et capacités.
+#[cfg(not(feature = "android-port"))]
 fn seq_port_details(port_id: &str) -> (String, String) {
     let Some((client_id, port_number)) = parse_seq_port(port_id) else {
         return (String::new(), String::new());
@@ -2192,6 +2214,7 @@ fn seq_port_details(port_id: &str) -> (String, String) {
     (client, port)
 }
 
+#[cfg(not(feature = "android-port"))]
 fn card_longname(card: u32) -> Option<String> {
     let ctl = alsa::ctl::Ctl::new(&format!("hw:{card}"), false).ok()?;
     let info = ctl.card_info().ok()?;
@@ -2204,6 +2227,7 @@ fn card_longname(card: u32) -> Option<String> {
 /// Retrouve la carte ALSA associée à un port RawMIDI ou séquenceur, en
 /// comparant son nom à celui du client ALSA (insensible à la casse et à la
 /// ponctuation).
+#[cfg(not(feature = "android-port"))]
 fn card_index_for_port(port_id: &str, alias: &str) -> Option<u32> {
     if port_id.starts_with("raw:") {
         return parse_raw_card(port_id);
@@ -2225,6 +2249,7 @@ fn card_index_for_port(port_id: &str, alias: &str) -> Option<u32> {
 
 /// Remonte du nœud ALSA d'une carte USB jusqu'au périphérique USB parent
 /// dans sysfs (le dossier qui porte idVendor/idProduct).
+#[cfg(not(feature = "android-port"))]
 fn sysfs_usb_device_for_card(card: u32) -> Option<std::path::PathBuf> {
     let device = std::fs::canonicalize(format!("/sys/class/sound/card{card}/device")).ok()?;
     let mut current = Some(device.as_path());
@@ -2237,6 +2262,7 @@ fn sysfs_usb_device_for_card(card: u32) -> Option<std::path::PathBuf> {
     None
 }
 
+#[cfg(not(feature = "android-port"))]
 fn usb_device_by_name(alias: &str) -> Option<std::path::PathBuf> {
     let needle = compact_name(alias);
     if needle.len() < 4 {
@@ -2260,6 +2286,7 @@ fn usb_device_by_name(alias: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+#[cfg(not(feature = "android-port"))]
 fn usb_speed_label(raw: &str) -> String {
     match raw {
         "1.5" => "1,5 Mbit/s (basse vitesse)".to_string(),
@@ -2271,6 +2298,7 @@ fn usb_speed_label(raw: &str) -> String {
     }
 }
 
+#[cfg(not(feature = "android-port"))]
 fn usb_class_label(class: &str, subclass: &str) -> String {
     let class = u8::from_str_radix(class.trim_start_matches("0x"), 16).unwrap_or(0);
     let subclass = u8::from_str_radix(subclass.trim_start_matches("0x"), 16).unwrap_or(0);
@@ -2287,6 +2315,7 @@ fn usb_class_label(class: &str, subclass: &str) -> String {
     }
 }
 
+#[cfg(not(feature = "android-port"))]
 fn usb_interfaces_summary(usb_device: &std::path::Path) -> String {
     let Some(name) = usb_device.file_name().and_then(|name| name.to_str()) else {
         return String::new();
@@ -2319,6 +2348,7 @@ fn usb_interfaces_summary(usb_device: &std::path::Path) -> String {
     labels.join(", ")
 }
 
+#[cfg(not(feature = "android-port"))]
 fn fill_usb_info(info: &mut KeyboardInfo, usb_device: &std::path::Path) {
     let vendor_id = read_sysfs(&usb_device.join("idVendor")).map(|v| v.to_ascii_uppercase());
     let product_id = read_sysfs(&usb_device.join("idProduct")).map(|v| v.to_ascii_uppercase());
@@ -2363,6 +2393,7 @@ fn fill_usb_info(info: &mut KeyboardInfo, usb_device: &std::path::Path) {
     info.usb_interfaces = usb_interfaces_summary(usb_device);
 }
 
+#[cfg(not(feature = "android-port"))]
 fn fill_midi_bus_info(info: &mut KeyboardInfo, port_id: &str, card: Option<u32>) {
     if let Some(card) = card {
         if let Some(longname) = card_longname(card) {
@@ -2410,7 +2441,7 @@ fn fill_midi_bus_info(info: &mut KeyboardInfo, port_id: &str, card: Option<u32>)
 /// de groupe. Le nombre de touches n'est PAS déduit d'octets ambigus (voir
 /// plus bas) : il reste inconnu tant qu'aucun format vérifié ne le donne.
 /// Renvoie `None` si le paquet n'est pas un manifeste Yamaha.
-fn parse_yamaha_inquiry(data: &[u8]) -> Option<KeyboardInfo> {
+pub(crate) fn parse_yamaha_inquiry(data: &[u8]) -> Option<KeyboardInfo> {
     // Préfixe Yamaha complet F0 43 10 7D et longueur bornée (réponse
     // Device Inquiry courte) : tout paquet plus long ou mal formé est
     // rejeté plutôt que « deviné ».
@@ -2456,6 +2487,7 @@ fn parse_yamaha_inquiry(data: &[u8]) -> Option<KeyboardInfo> {
 /// informations ALSA (nom de carte, identifiant, transport) et la liste des
 /// fonctions réellement utilisées par l'application.
 /// Requiert le port : appelé depuis le fil QML uniquement.
+#[cfg(not(feature = "android-port"))]
 pub fn keyboard_info(port_id: &str) -> KeyboardInfo {
     let mut info = KeyboardInfo::default();
     // Nom et identifiant depuis la sélection courante.
@@ -2533,6 +2565,7 @@ pub fn keyboard_info(port_id: &str) -> KeyboardInfo {
     info
 }
 
+#[cfg(not(feature = "android-port"))]
 fn query_yamaha_inquiry(seq_id: &str) -> Option<KeyboardInfo> {
     let parts: Vec<&str> = seq_id.split(':').collect();
     if parts.len() != 2 { return None; }
@@ -2583,6 +2616,7 @@ fn query_yamaha_inquiry(seq_id: &str) -> Option<KeyboardInfo> {
 }
 
 /// Envoie un changement de contrôleur (canal 0) au périphérique visé.
+#[cfg(not(feature = "android-port"))]
 pub fn send_control_change(port_id: &str, param: u8, value: u8) -> Result<String, String> {
     let bytes = [0xB0u8, param & 0x7F, value & 0x7F];
     let target = resolve_local_control_target(port_id)?;
@@ -2605,3 +2639,24 @@ pub fn send_control_change(port_id: &str, param: u8, value: u8) -> Result<String
         },
     }
 }
+
+
+// --- Variantes Android (feature `android-port`) ---------------------------
+// L'implémentation vit dans `android.rs` (JNI vers android.media.midi) ; ces
+// fonctions gardent exactement les mêmes signatures que celles d'ALSA pour
+// que le pont QML ne connaisse pas la plateforme.
+
+#[cfg(feature = "android-port")]
+pub use crate::android::{
+    describe_yamaha_port, keyboard_info, list_midi_inputs, list_rawmidi_ports,
+    resolve_local_control_target, send_control_change, send_local_control,
+    seq_port_for_raw, watch_device_changes,
+};
+
+/// Aucun bruit ALSA à filtrer sur Android (pas de libasound).
+#[cfg(feature = "android-port")]
+pub fn filter_alsa_noise() {}
+
+/// PipeWire n'existe pas sur Android : aucun réglage d'environnement.
+#[cfg(feature = "android-port")]
+pub fn sync_pipewire_latency(_config: AudioConfig) {}

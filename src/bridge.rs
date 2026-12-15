@@ -156,7 +156,7 @@ pub mod qobject {
 }
 
 use crate::audio::{
-    AudioCommand, SynthAudio, SynthFxOptions, list_midi_inputs, list_output_devices,
+    SynthAudio, SynthFxOptions, list_midi_inputs, list_output_devices,
 };
 use crate::storage::Settings;
 use cxx_qt::CxxQtType;
@@ -191,7 +191,7 @@ pub const INSTRUMENTS: &[(&str, u8)] = &[
 /// La pédale de sustain (CC 64) garde aussi allumées les notes relâchées
 /// tant qu'elle est enfoncée.
 #[derive(Default)]
-struct NoteState {
+pub(crate) struct NoteState {
     low: AtomicU64,
     high: AtomicU64,
     sus_low: AtomicU64,
@@ -202,7 +202,7 @@ struct NoteState {
 
 impl NoteState {
     /// Découpe une touche en (mot de bits, masque) : 0–63 puis 64–127.
-    fn slot(&self, note: u8) -> (&AtomicU64, u64) {
+    pub(crate) fn slot(&self, note: u8) -> (&AtomicU64, u64) {
         let note = note.min(127);
         if note < 64 {
             (&self.low, 1u64 << note)
@@ -211,7 +211,7 @@ impl NoteState {
         }
     }
 
-    fn sus_slot(&self, note: u8) -> (&AtomicU64, u64) {
+    pub(crate) fn sus_slot(&self, note: u8) -> (&AtomicU64, u64) {
         let note = note.min(127);
         if note < 64 {
             (&self.sus_low, 1u64 << note)
@@ -220,12 +220,12 @@ impl NoteState {
         }
     }
 
-    fn press(&self, note: u8) {
+    pub(crate) fn press(&self, note: u8) {
         let (word, mask) = self.slot(note);
         word.fetch_or(mask, Ordering::Relaxed);
     }
 
-    fn release(&self, note: u8) {
+    pub(crate) fn release(&self, note: u8) {
         let (word, mask) = self.slot(note);
         if self.pedal.load(Ordering::Relaxed) {
             // La note reste sonore : on la déplace dans l'ensemble soutenu.
@@ -239,7 +239,7 @@ impl NoteState {
         }
     }
 
-    fn set_pedal(&self, value: u8) {
+    pub(crate) fn set_pedal(&self, value: u8) {
         let on = value >= 64;
         self.pedal.store(on, Ordering::Relaxed);
         self.pedal_value.store(value, Ordering::Relaxed);
@@ -250,15 +250,15 @@ impl NoteState {
         }
     }
 
-    fn sustain(&self) -> bool {
+    pub(crate) fn sustain(&self) -> bool {
         self.pedal.load(Ordering::Relaxed)
     }
 
-    fn pedal_value(&self) -> u8 {
+    pub(crate) fn pedal_value(&self) -> u8 {
         self.pedal_value.load(Ordering::Relaxed)
     }
 
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.low.store(0, Ordering::Relaxed);
         self.high.store(0, Ordering::Relaxed);
         self.sus_low.store(0, Ordering::Relaxed);
@@ -616,6 +616,166 @@ fn sanitized_gain(gain: f32) -> Option<f32> {
     } else {
         None
     }
+}
+
+
+/// Lance le fil de lecture MIDI pour l'entrée `id`. Linux : abonnement au
+/// port du séquenceur ALSA. Android : sessions `android.media.midi`
+/// (implémentation dans `android.rs`). Renvoie `None` si l'entrée n'a pas
+/// pu être ouverte.
+#[cfg(not(feature = "android-port"))]
+fn spawn_midi_reader(
+    id_for_thread: String,
+    stop: Arc<AtomicBool>,
+    producer: crate::audio::CommandSender,
+    held: Arc<NoteState>,
+    held_bank: Arc<AtomicU16>,
+) -> Option<std::thread::JoinHandle<()>> {
+    use crate::audio::AudioCommand;
+    let stop_clone = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+            let mut id = id_for_thread;
+            // Un id "raw:N,0,0" ne porte que le CC122 : on route les
+            // notes via le port sequencer correspondant, si trouvé.
+            if id.starts_with("raw:") {
+                match crate::audio::seq_port_for_raw(&id) {
+                    Some(seq_id) => id = seq_id,
+                    None => return, // pas d'équivalent sequencer : pas de notes
+                }
+            }
+            let seq = match alsa::seq::Seq::open(None, None, true) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let _ = seq.set_client_name(c"qfluidsynth-mobile");
+            let our_port = match seq.create_simple_port(
+                c"qfluidsynth-mobile in",
+                alsa::seq::PortCap::WRITE | alsa::seq::PortCap::SUBS_WRITE,
+                alsa::seq::PortType::MIDI_GENERIC,
+            ) {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            // Parse "client:port" sequencer (déjà résolu depuis raw: ci-dessus).
+            if id.starts_with("raw:") { return; }
+            let parts: Vec<&str> = id.split(':').collect();
+            if parts.len() != 2 { return; }
+            let src_client: i32 = parts[0].parse().unwrap_or(-1);
+            let src_port: i32 = parts[1].parse().unwrap_or(-1);
+            if src_client < 0 || src_port < 0 { return; }
+
+            let ps = match alsa::seq::PortSubscribe::empty() {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            ps.set_sender(alsa::seq::Addr { client: src_client, port: src_port });
+            let our_client = seq.client_id().unwrap_or(-1);
+            ps.set_dest(alsa::seq::Addr { client: our_client, port: our_port });
+            let _ = seq.subscribe_port(&ps);
+
+            let mut input = seq.input();
+            // Descripteurs ALSA (crate alsa 0.9.1) : le récepteur est
+            // `(&seq, Some(Direction::Capture))` implantant
+            // `alsa::poll::Descriptors`, dont `get()` donne les `pollfd`.
+            use alsa::poll::Descriptors as _;
+            let mut poll_fds: Vec<libc::pollfd> =
+                (&seq, Some(alsa::Direction::Capture)).get().unwrap_or_default();
+            while !stop_clone.load(Ordering::Relaxed) {
+                // Poll court (20 ms) : le drapeau d'arrêt est relu
+                // souvent ; event_input_pending(true) pouvait dormir
+                // indéfiniment si le clavier n'envoyait rien.
+                if poll_fds.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+                if alsa::poll::poll(&mut poll_fds, 20).is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+                if !poll_fds.iter().any(|fd| fd.revents & libc::POLLIN != 0) {
+                    continue;
+                }
+                // Drain complet : on épuise le tampon avant de repoll.
+                loop {
+                    if stop_clone.load(Ordering::Relaxed) { break; }
+                    // fetch_sequencer = true : avec false, ALSA ne
+                    // lit que son tampon local (vide), n'aspire rien
+                    // du séquenceur et la boucle ne traite aucun
+                    // évènement tout en tournant à vide.
+                    match input.event_input_pending(true) {
+                        Ok(n) if n > 0 => {}
+                        _ => break,
+                    }
+                    let ev = match input.event_input() {
+                        Ok(ev) => ev,
+                        Err(_) => break,
+                    };
+                    use alsa::seq::{EvCtrl, EvNote};
+                    match ev.get_type() {
+                        alsa::seq::EventType::Noteon => {
+                            if let Some(n) = ev.get_data::<EvNote>() {
+                                if n.velocity == 0 {
+                                    held.release(n.note);
+                                    producer.push(AudioCommand::MidiNoteOff { channel: n.channel, note: n.note });
+                                } else {
+                                    held.press(n.note);
+                                    producer.push(AudioCommand::MidiNoteOn { channel: n.channel, note: n.note, velocity: n.velocity });
+                                }
+                            }
+                        }
+                        alsa::seq::EventType::Noteoff => {
+                            if let Some(n) = ev.get_data::<EvNote>() {
+                                held.release(n.note);
+                                producer.push(AudioCommand::MidiNoteOff { channel: n.channel, note: n.note });
+                            }
+                        }
+                        alsa::seq::EventType::Pgmchange => {
+                            if let Some(c) = ev.get_data::<EvCtrl>() {
+                                // Le clavier physique change le programme du canal ;
+                                // la banque reste celle choisie dans l'interface
+                                // (le Yamaha n'envoie pas de CC0/CC32 utile ici).
+                                let bank = if c.channel == 0 {
+                                    held_bank.load(Ordering::Relaxed)
+                                } else {
+                                    0
+                                };
+                                producer.push(AudioCommand::MidiProgramChange { channel: c.channel, bank, program: c.value as u8 });
+                            }
+                        }
+                        alsa::seq::EventType::Controller => {
+                            if let Some(c) = ev.get_data::<EvCtrl>() {
+                                if c.param == 64 {
+                                    // Pédale de sustain : on garde les notes allumées
+                                    // côté visuel, et FluidSynth gère la tenue audio.
+                                    held.set_pedal(c.value as u8);
+                                    producer.push(AudioCommand::MidiControlChange {
+                                        channel: c.channel,
+                                        param: 64,
+                                        value: c.value as u8,
+                                    });
+                                } else if c.param == 120 || c.param == 123 {
+                                    held.clear();
+                                    producer.push(AudioCommand::MidiAllNotesOff);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+    });
+    Some(handle)
+}
+
+#[cfg(feature = "android-port")]
+fn spawn_midi_reader(
+    id_for_thread: String,
+    stop: Arc<AtomicBool>,
+    producer: crate::audio::CommandSender,
+    held: Arc<NoteState>,
+    held_bank: Arc<AtomicU16>,
+) -> Option<std::thread::JoinHandle<()>> {
+    crate::android::spawn_midi_reader(id_for_thread, stop, producer, held, held_bank)
 }
 
 impl MidiControllerRust {
@@ -1300,6 +1460,13 @@ impl qobject::MidiController {
     pub fn add_soundfont(mut self: Pin<&mut Self>, path: &QString) {
         let cleaned = clean_path(&path.to_string());
         if cleaned.is_empty() { return; }
+        let cleaned = match crate::storage::import_soundfont_path(&cleaned) {
+            Ok(path) => path,
+            Err(err) => {
+                self.as_mut().set_status(QString::from(&err));
+                return;
+            }
+        };
         if crate::storage::validate_soundfont(&cleaned).is_err() {
             self.as_mut().set_status(QString::from(&format!("SoundFont invalide : {cleaned}")));
             return;
@@ -1422,142 +1589,17 @@ impl qobject::MidiController {
                 let held = Arc::clone(&self.rust().notes);
                 let held_bank = Arc::clone(&self.rust().current_bank);
                 let stop = Arc::new(AtomicBool::new(false));
-                let stop_clone = Arc::clone(&stop);
-                let id_for_thread = id.clone();
-                let handle = std::thread::spawn(move || {
-                    let mut id = id_for_thread;
-                    // Un id "raw:N,0,0" ne porte que le CC122 : on route les
-                    // notes via le port sequencer correspondant, si trouvé.
-                    if id.starts_with("raw:") {
-                        match crate::audio::seq_port_for_raw(&id) {
-                            Some(seq_id) => id = seq_id,
-                            None => return, // pas d'équivalent sequencer : pas de notes
-                        }
-                    }
-                    let seq = match alsa::seq::Seq::open(None, None, true) {
-                        Ok(s) => s,
-                        Err(_) => return,
-                    };
-                    let _ = seq.set_client_name(c"qfluidsynth-mobile");
-                    let our_port = match seq.create_simple_port(
-                        c"qfluidsynth-mobile in",
-                        alsa::seq::PortCap::WRITE | alsa::seq::PortCap::SUBS_WRITE,
-                        alsa::seq::PortType::MIDI_GENERIC,
-                    ) {
-                        Ok(p) => p,
-                        Err(_) => return,
-                    };
-                    // Parse "client:port" sequencer (déjà résolu depuis raw: ci-dessus).
-                    if id.starts_with("raw:") { return; }
-                    let parts: Vec<&str> = id.split(':').collect();
-                    if parts.len() != 2 { return; }
-                    let src_client: i32 = parts[0].parse().unwrap_or(-1);
-                    let src_port: i32 = parts[1].parse().unwrap_or(-1);
-                    if src_client < 0 || src_port < 0 { return; }
-
-                    let ps = match alsa::seq::PortSubscribe::empty() {
-                        Ok(p) => p,
-                        Err(_) => return,
-                    };
-                    ps.set_sender(alsa::seq::Addr { client: src_client, port: src_port });
-                    let our_client = seq.client_id().unwrap_or(-1);
-                    ps.set_dest(alsa::seq::Addr { client: our_client, port: our_port });
-                    let _ = seq.subscribe_port(&ps);
-
-                    let mut input = seq.input();
-                    // Descripteurs ALSA (crate alsa 0.9.1) : le récepteur est
-                    // `(&seq, Some(Direction::Capture))` implantant
-                    // `alsa::poll::Descriptors`, dont `get()` donne les `pollfd`.
-                    use alsa::poll::Descriptors as _;
-                    let mut poll_fds: Vec<libc::pollfd> =
-                        (&seq, Some(alsa::Direction::Capture)).get().unwrap_or_default();
-                    while !stop_clone.load(Ordering::Relaxed) {
-                        // Poll court (20 ms) : le drapeau d'arrêt est relu
-                        // souvent ; event_input_pending(true) pouvait dormir
-                        // indéfiniment si le clavier n'envoyait rien.
-                        if poll_fds.is_empty() {
-                            std::thread::sleep(std::time::Duration::from_millis(20));
-                            continue;
-                        }
-                        if alsa::poll::poll(&mut poll_fds, 20).is_err() {
-                            std::thread::sleep(std::time::Duration::from_millis(20));
-                            continue;
-                        }
-                        if !poll_fds.iter().any(|fd| fd.revents & libc::POLLIN != 0) {
-                            continue;
-                        }
-                        // Drain complet : on épuise le tampon avant de repoll.
-                        loop {
-                            if stop_clone.load(Ordering::Relaxed) { break; }
-                            // fetch_sequencer = true : avec false, ALSA ne
-                            // lit que son tampon local (vide), n'aspire rien
-                            // du séquenceur et la boucle ne traite aucun
-                            // évènement tout en tournant à vide.
-                            match input.event_input_pending(true) {
-                                Ok(n) if n > 0 => {}
-                                _ => break,
-                            }
-                            let ev = match input.event_input() {
-                                Ok(ev) => ev,
-                                Err(_) => break,
-                            };
-                            use alsa::seq::{EvCtrl, EvNote};
-                            match ev.get_type() {
-                                alsa::seq::EventType::Noteon => {
-                                    if let Some(n) = ev.get_data::<EvNote>() {
-                                        if n.velocity == 0 {
-                                            held.release(n.note);
-                                            producer.push(AudioCommand::MidiNoteOff { channel: n.channel, note: n.note });
-                                        } else {
-                                            held.press(n.note);
-                                            producer.push(AudioCommand::MidiNoteOn { channel: n.channel, note: n.note, velocity: n.velocity });
-                                        }
-                                    }
-                                }
-                                alsa::seq::EventType::Noteoff => {
-                                    if let Some(n) = ev.get_data::<EvNote>() {
-                                        held.release(n.note);
-                                        producer.push(AudioCommand::MidiNoteOff { channel: n.channel, note: n.note });
-                                    }
-                                }
-                                alsa::seq::EventType::Pgmchange => {
-                                    if let Some(c) = ev.get_data::<EvCtrl>() {
-                                        // Le clavier physique change le programme du canal ;
-                                        // la banque reste celle choisie dans l'interface
-                                        // (le Yamaha n'envoie pas de CC0/CC32 utile ici).
-                                        let bank = if c.channel == 0 {
-                                            held_bank.load(Ordering::Relaxed)
-                                        } else {
-                                            0
-                                        };
-                                        producer.push(AudioCommand::MidiProgramChange { channel: c.channel, bank, program: c.value as u8 });
-                                    }
-                                }
-                                alsa::seq::EventType::Controller => {
-                                    if let Some(c) = ev.get_data::<EvCtrl>() {
-                                        if c.param == 64 {
-                                            // Pédale de sustain : on garde les notes allumées
-                                            // côté visuel, et FluidSynth gère la tenue audio.
-                                            held.set_pedal(c.value as u8);
-                                            producer.push(AudioCommand::MidiControlChange {
-                                                channel: c.channel,
-                                                param: 64,
-                                                value: c.value as u8,
-                                            });
-                                        } else if c.param == 120 || c.param == 123 {
-                                            held.clear();
-                                            producer.push(AudioCommand::MidiAllNotesOff);
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                });
+                let handle = spawn_midi_reader(
+                    id.clone(),
+                    Arc::clone(&stop),
+                    producer,
+                    held,
+                    held_bank,
+                );
+                let connected = handle.is_some();
                 self.as_mut().rust_mut().midi_stop = Some(stop);
-                self.as_mut().rust_mut().midi_thread = Some(handle);
-                self.as_mut().set_midi_connected(true);
+                self.as_mut().rust_mut().midi_thread = handle;
+                self.as_mut().set_midi_connected(connected);
             }
         } else {
             self.as_mut().set_midi_connected(false);
@@ -1597,7 +1639,7 @@ impl qobject::MidiController {
                 "model": if info.model.is_empty() { serde_json::Value::String("Non communiqué par le clavier".to_string()) } else { serde_json::Value::String(info.model) },
                 "id": info.id_label,
                 "transport": info.transport_label,
-                "keys": if info.keys_label.is_empty() { "Non exposé par USB ni par ALSA (aucune réponse SysEx)".to_string() } else { info.keys_label },
+                "keys": if info.keys_label.is_empty() { "Non exposé par USB ni par le bus MIDI (aucune réponse SysEx)".to_string() } else { info.keys_label },
                 "sysex": info.sysex_reply,
                 "usb": {
                     "manufacturer": info.usb_manufacturer,

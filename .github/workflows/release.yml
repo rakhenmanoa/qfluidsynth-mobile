@@ -1,0 +1,179 @@
+name: Release AppImage et APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  appimage:
+    name: AppImage Linux x86_64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Qt 6 bureau (aqtinstall)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: "linux"
+          target: "desktop"
+          arch: "linux_gcc_64"
+          cache: true
+
+      - name: Outils Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Dépendances système
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfluidsynth-dev libasound2-dev libgl1-mesa-dev libegl1-mesa-dev \
+            libxkbcommon-dev libxcb-cursor0 patchelf libfuse2 desktop-file-utils \
+            xz-utils zsync ca-certificates
+
+      - name: Compilation Rust + Qt
+        run: |
+          export QMAKE="$QT_ROOT_DIR/bin/qmake6"
+          [ -x "$QMAKE" ] || export QMAKE="$QT_ROOT_DIR/bin/qmake"
+          echo "QMAKE=$QMAKE" >> "$GITHUB_ENV"
+          cargo build --release --locked
+
+      - name: Construire l'AppImage
+        run: |
+          set -euo pipefail
+          curl -fsSL -o linuxdeploy \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          curl -fsSL -o linuxdeploy-plugin-qt \
+            https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
+          chmod +x linuxdeploy linuxdeploy-plugin-qt
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          export PATH="$PWD:$PATH"
+          ./linuxdeploy \
+            --appdir AppDir \
+            --executable target/release/qfluidsynth-mobile \
+            --desktop-file assets/qfluidsynth-mobile.desktop \
+            --icon-file assets/qfluidsynth-mobile.svg \
+            --plugin qt \
+            --output appimage
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME:-0.0.0}"
+          # Retire le préfixe v éventuel du nom de fichier.
+          VERSION="${VERSION#v}"
+          APPIMAGE=$(find . -maxdepth 1 -name '*.AppImage' ! -name 'linuxdeploy*' | head -n 1)
+          cp "$APPIMAGE" "dist/qfluidsynth-mobile-${VERSION}-x86_64.AppImage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage
+          path: dist/*.AppImage
+          if-no-files-found: error
+
+  android:
+    name: APK Android arm64-v8a
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: SDK Android
+        uses: android-actions/setup-android@v3
+
+      - name: NDK et plateforme Android
+        run: |
+          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          NDK_DIR="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+
+      - name: Outils Rust + cible Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Qt 6 hôte et Android (aqtinstall)
+        run: |
+          python3 -m pip install --user aqtinstall
+          export PATH="$HOME/.local/bin:$PATH"
+          aqt install-qt linux desktop 6.8.3 linux_gcc_64 -O /opt/Qt
+          aqt install-qt linux android 6.8.3 android_arm64_v8a -O /opt/Qt
+          echo "QT_HOST_PATH=/opt/Qt/6.8.3/gcc_64" >> "$GITHUB_ENV"
+          echo "QT_ANDROID=/opt/Qt/6.8.3/android_arm64_v8a" >> "$GITHUB_ENV"
+          echo "QMAKE=/opt/Qt/6.8.3/android_arm64_v8a/bin/qmake" >> "$GITHUB_ENV"
+          echo "/opt/Qt/6.8.3/gcc_64/bin" >> "$GITHUB_PATH"
+
+      - name: FluidSynth NDK arm64-v8a (vcpkg)
+        run: |
+          set -euo pipefail
+          export VCPKG_ROOT=/opt/vcpkg
+          sudo git clone --depth 1 https://github.com/microsoft/vcpkg /opt/vcpkg
+          sudo /opt/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          /opt/vcpkg/vcpkg install fluidsynth:arm64-android --triplet arm64-android
+          echo "FLUIDSYNTH_ANDROID_PREFIX=/opt/vcpkg/installed/arm64-android" >> "$GITHUB_ENV"
+          echo "VCPKG_ROOT=/opt/vcpkg" >> "$GITHUB_ENV"
+
+      - name: Compiler l'APK (Qt CMake + Rust NDK)
+        run: |
+          set -euo pipefail
+          ./android/build.sh "$PWD/build-android"
+
+      - name: Signer l'APK (clé debug)
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          APK=$(find build-android -name '*.apk' | sort | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "Aucun APK produit" >&2
+            find build-android -maxdepth 5 -type f | head -n 50 >&2
+            exit 1
+          fi
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          VERSION="${VERSION#v}"
+          mkdir -p dist
+          if "$BUILD_TOOLS/apksigner" verify "$APK" >/dev/null 2>&1; then
+            cp "$APK" "dist/qfluidsynth-mobile-${VERSION}-arm64-v8a.apk"
+          else
+            keytool -genkeypair -keystore debug.keystore -storepass android -alias androiddebugkey \
+              -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            "$BUILD_TOOLS/zipalign" -f 4 "$APK" aligned.apk
+            "$BUILD_TOOLS/apksigner" sign --ks debug.keystore --ks-pass pass:android \
+              --key-pass pass:android --out "dist/qfluidsynth-mobile-${VERSION}-arm64-v8a.apk" aligned.apk
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: dist/*.apk
+          if-no-files-found: error
+
+  release:
+    name: Publier la release GitHub
+    needs: [appimage, android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: qfluidsynth-mobile ${{ github.ref_name }}
+          generate_release_notes: true
+          files: dist/*
+          fail_on_unmatched_files: true

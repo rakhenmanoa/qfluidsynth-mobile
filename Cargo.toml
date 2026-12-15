@@ -2,11 +2,19 @@
 name = "qfluidsynth-mobile"
 version = "0.1.12"
 edition = "2021"
-description = "Contrôleur de clavier MIDI USB sous Linux : FluidSynth reçoit les notes du clavier ALSA et les synthétise via un SoundFont"
+description = "Contrôleur de clavier MIDI USB : FluidSynth reçoit les notes du clavier et les synthétise via un SoundFont (Linux et Android)"
+
+[lib]
+name = "qfluidsynth_mobile"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+# Voie Android : sélectionne l'implémentation MIDI JNI/Android au lieu d'ALSA.
+# À activer aussi sur un hôte Linux pour vérifier la compilation de ce code.
+android-port = ["dep:jni", "dep:ndk-context"]
 
 [dependencies]
 cpal = "0.15"
-alsa = "0.9"
 cxx = "1.0"
 cxx-qt = "0.10"
 cxx-qt-lib = { version = "0.10", features = ["qt_full"] }
@@ -14,6 +22,11 @@ libc = "0.2"
 ringbuf = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+jni = { version = "0.21", optional = true }
+ndk-context = { version = "0.1", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = "0.9"
 
 [build-dependencies]
 cxx-qt-build = { version = "0.10", features = ["link_qt_object_files"] }

@@ -12,11 +12,21 @@ pub const DEFAULT_SOUNDFONTS: &[&str] = &[
 ];
 
 pub fn default_soundfont() -> String {
-    DEFAULT_SOUNDFONTS
-        .iter()
-        .find(|path| Path::new(path).is_file())
-        .map(|path| path.to_string())
-        .unwrap_or_else(|| "/usr/share/soundfonts/FluidR3_GM.sf2".to_string())
+    #[cfg(feature = "android-port")]
+    {
+        // Sur Android, le SoundFont est copié dans le dossier privé de
+        // l'application (sélecteur de fichiers) : on le cherche là d'abord.
+        let candidate = crate::android::files_dir().join("soundfonts/FluidR3_GM.sf2");
+        candidate.to_string_lossy().to_string()
+    }
+    #[cfg(not(feature = "android-port"))]
+    {
+        DEFAULT_SOUNDFONTS
+            .iter()
+            .find(|path| Path::new(path).is_file())
+            .map(|path| path.to_string())
+            .unwrap_or_else(|| "/usr/share/soundfonts/FluidR3_GM.sf2".to_string())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,13 +155,37 @@ const APP_DIR: &str = "qfluidsynth-mobile";
 const LEGACY_DIR: &str = "synth-alarm";
 
 fn config_dir_for(name: &str) -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join(name);
+    #[cfg(feature = "android-port")]
+    {
+        // Le stockage XDG n'existe pas sur Android : dossier privé fourni par
+        // l'activité (Context.getFilesDir()), isolé par l'application.
+        let _ = name;
+        crate::android::files_dir()
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".config").join(name)
+    #[cfg(not(feature = "android-port"))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(dir).join(name);
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        home.join(".config").join(name)
+    }
+}
+
+/// Normalise un SoundFont choisi dans l'interface. Sur Android le sélecteur
+/// renvoie une URI `content://` : le flux est copié dans le stockage privé
+/// (FluidSynth a besoin d'un vrai chemin de fichier). Ailleurs, no-op.
+pub fn import_soundfont_path(raw: &str) -> Result<String, String> {
+    #[cfg(feature = "android-port")]
+    {
+        crate::android::import_content_uri(raw)
+    }
+    #[cfg(not(feature = "android-port"))]
+    {
+        Ok(raw.to_string())
+    }
 }
 
 pub fn config_path() -> PathBuf {

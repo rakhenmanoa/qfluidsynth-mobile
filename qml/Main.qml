@@ -1697,7 +1697,7 @@ ApplicationWindow {
                     model: [
                         { label: "Nom", value: root.keyboardInfo.name || "—" },
                         { label: "Modèle", value: root.keyboardInfo.model || "—" },
-                        { label: "Identifiant ALSA", value: root.keyboardInfo.id || "—" },
+                        { label: "Identifiant", value: root.keyboardInfo.id || "—" },
                         { label: "Transport", value: root.keyboardInfo.transport || "—" },
                         { label: "Touches", value: root.keyboardInfo.keys || "—" },
                         { label: "Réponse SysEx Yamaha", value: root.keyboardInfo.sysex ? "Oui (Device Inquiry)" : "Non" }
@@ -1730,7 +1730,7 @@ ApplicationWindow {
                 }
 
                 Text {
-                    text: "Bus USB (sysfs)"
+                    text: "Bus USB"
                     color: root.text
                     font.pixelSize: 14
                     font.bold: true
@@ -1775,7 +1775,7 @@ ApplicationWindow {
                 }
 
                 Text {
-                    text: "Bus MIDI (ALSA)"
+                    text: "Bus MIDI"
                     color: root.text
                     font.pixelSize: 14
                     font.bold: true
@@ -1783,10 +1783,10 @@ ApplicationWindow {
 
                 Repeater {
                     model: [
-                        { label: "Carte ALSA", value: (root.keyboardInfo.midi_bus && root.keyboardInfo.midi_bus.card) || "Non communiqué" },
+                        { label: "Périphérique MIDI", value: (root.keyboardInfo.midi_bus && root.keyboardInfo.midi_bus.card) || "Non communiqué" },
                         { label: "RawMIDI", value: (root.keyboardInfo.midi_bus && root.keyboardInfo.midi_bus.rawmidi) || "Non communiqué" },
-                        { label: "Client séquenceur", value: (root.keyboardInfo.midi_bus && root.keyboardInfo.midi_bus.client) || "Non communiqué" },
-                        { label: "Port séquenceur", value: (root.keyboardInfo.midi_bus && root.keyboardInfo.midi_bus.port) || "Non communiqué" }
+                        { label: "Client / périphérique", value: (root.keyboardInfo.midi_bus && root.keyboardInfo.midi_bus.client) || "Non communiqué" },
+                        { label: "Port / capacités", value: (root.keyboardInfo.midi_bus && root.keyboardInfo.midi_bus.port) || "Non communiqué" }
                     ]
                     delegate: RowLayout {
                         Layout.fillWidth: true
