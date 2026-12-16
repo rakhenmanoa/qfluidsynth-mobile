@@ -374,7 +374,14 @@ fn clamp_preset_to_presets(
 
 /// Décode une URL `file://` venant d'un sélecteur de fichiers Qt.
 fn clean_path(raw: &str) -> String {
-    let text = raw.strip_prefix("file://").unwrap_or(raw);
+    let trimmed = raw.trim();
+    // URI SAF Android : les segments sont percent-encodés (`%3A`, `%2F`…) et
+    // doivent le rester, sinon ContentResolver ne retrouve plus le document
+    // (« accès au fichier refusé »). On la transmet telle quelle.
+    if trimmed.starts_with("content://") {
+        return trimmed.to_string();
+    }
+    let text = trimmed.strip_prefix("file://").unwrap_or(trimmed);
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -1833,7 +1840,16 @@ impl qobject::MidiController {
 
 #[cfg(test)]
 mod tests {
-    use super::{NoteState, sanitized_gain};
+    use super::{NoteState, clean_path, sanitized_gain};
+
+    /// URI SAF Android : les percent-encodages doivent survivre (sinon
+    /// ContentResolver ne retrouve plus le document choisi).
+    #[test]
+    fn clean_path_preserves_android_content_uri() {
+        let uri = "content://com.android.externalstorage.documents/document/primary%3ADownload%2Fmon%20son.sf2";
+        assert_eq!(clean_path(&format!("  {uri}  ")), uri);
+        assert_eq!(clean_path("file:///tmp/mon%20son.sf2"), "/tmp/mon son.sf2");
+    }
 
     /// E30 (gain) : NaN/inf/négatif sont rejetés (None = garder l'ancien
     /// réglage), les valeurs valides sont plafonnées à MAX_GAIN, zéro

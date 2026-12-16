@@ -170,18 +170,14 @@ public final class AndroidMidi {
     private static void requestRuntimePermissions(Activity activity) {
         List<String> wanted = new ArrayList<>();
         try {
-            if (Build.VERSION.SDK_INT >= 33) {
-                if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                        != PackageManager.PERMISSION_GRANTED) {
-                    wanted.add(Manifest.permission.POST_NOTIFICATIONS);
-                }
-                if (activity.checkSelfPermission("android.permission.READ_MEDIA_AUDIO")
-                        != PackageManager.PERMISSION_GRANTED) {
-                    wanted.add("android.permission.READ_MEDIA_AUDIO");
-                }
-            } else if (activity.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
-                    != PackageManager.PERMISSION_GRANTED) {
-                wanted.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+            // Les SoundFonts passent par le sélecteur SAF (content://), qui
+            // n'exige aucune permission de stockage. Seules les notifications
+            // (Android 13+) sont demandées ; les anciennes permissions
+            // média ne donnaient de toute façon pas accès aux .sf2.
+            if (Build.VERSION.SDK_INT >= 33
+                    && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                            != PackageManager.PERMISSION_GRANTED) {
+                wanted.add(Manifest.permission.POST_NOTIFICATIONS);
             }
             if (!wanted.isEmpty()) {
                 Log.i(TAG, "Demande des permissions : " + wanted);

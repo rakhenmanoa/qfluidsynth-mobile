@@ -1847,7 +1847,10 @@ ApplicationWindow {
     FileDialog {
         id: soundfontDialog
         title: "Choisir un SoundFont"
-        nameFilters: ["SoundFonts (*.sf2 *.sf3)", "Tous les fichiers (*)"]
+        // Android : le sélecteur SAF filtre par type MIME déduit des filtres.
+        // Les extensions .sf2/.sf3 n'ont pas de type MIME universel, ce qui
+        // grise les fichiers ; on laisse tout sélectionnable (type */*).
+        nameFilters: Qt.platform.os === "android" ? [] : ["SoundFonts (*.sf2 *.sf3)", "Tous les fichiers (*)"]
         onAccepted: controller.set_soundfont(selectedFile.toString())
     }
 }

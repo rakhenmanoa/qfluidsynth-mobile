@@ -194,7 +194,7 @@ L'APK (arm64-v8a) est produit par la CI GitHub à partir d'un tag `v*` et publi�
 
 - **Clavier MIDI USB** : détection et sessions via `android.media.midi.MidiManager` (classe USB Audio/MIDI class-compliant).
 - **Audio** : sortie Oboe/AAudio via CPAL ; le SoundFont General MIDI `FluidR3_GS.sf2` (licence MIT, voir `android/assets/soundfonts/`) est embarqué dans l'APK et copié au premier lancement dans le stockage privé.
-- **SoundFonts** : le sélecteur Android (Storage Access Framework) permet d'importer un `.sf2` / `.sf3` ; le fichier choisi est copié dans `files/soundfonts/`. Les permissions de lecture média sont demandées au démarrage.
+- **SoundFonts** : le sélecteur Android (Storage Access Framework, URI `content://` conservée telle quelle) permet d'importer n'importe quel `.sf2` / `.sf3` ; le fichier choisi est copié dans `files/soundfonts/`. Aucune permission de stockage n'est requise ni demandée (seule la permission des notifications l'est sur Android 13+).
 - **Notification** : un service au premier plan affiche une notification permanente « Synthétiseur MIDI prêt » (permission notifications demandée sur Android 13+) et maintient le processus actif.
 - **Stockage** : configuration et SoundFonts vivent dans le dossier privé de l'application (`Context.getFilesDir()`).
 - **Icône** : icône de lanceur adaptative (fond sombre, motif du synthétiseur) déclinée en `mipmap` mdpi à xxxhdpi.
