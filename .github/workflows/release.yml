@@ -253,13 +253,20 @@ jobs:
             exit 1
           fi
           for permission in \
-            android.permission.READ_EXTERNAL_STORAGE \
-            android.permission.READ_MEDIA_AUDIO \
             android.permission.POST_NOTIFICATIONS \
             android.permission.FOREGROUND_SERVICE \
             android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK; do
             if ! grep -q "uses-permission: name='$permission'" <<<"$BADGING"; then
               echo "Permission manquante dans le manifeste : $permission" >&2
+              exit 1
+            fi
+          done
+          # Les SoundFonts passent par SAF : aucune permission de stockage.
+          for permission in \
+            android.permission.READ_EXTERNAL_STORAGE \
+            android.permission.READ_MEDIA_AUDIO; do
+            if grep -q "uses-permission: name='$permission'" <<<"$BADGING"; then
+              echo "Permission de stockage inutile dans le manifeste : $permission" >&2
               exit 1
             fi
           done
