@@ -60,6 +60,10 @@ jobs:
             https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
           chmod +x linuxdeploy linuxdeploy-plugin-qt
           export APPIMAGE_EXTRACT_AND_RUN=1
+          # Le QML est compilé dans le binaire (cxx-qt-build) : sans cette
+          # variable, qmlimportscanner ne voie aucun QML et linuxdeploy-plugin-qt
+          # n'embarque pas les modules QtQuick.Layouts / Dialogs / Controls.Basic.
+          export QML_SOURCES_PATHS="$PWD/qml"
           export PATH="$PWD:$PATH"
           ./linuxdeploy \
             --appdir AppDir \
