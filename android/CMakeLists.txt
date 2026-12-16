@@ -41,34 +41,18 @@ add_custom_command(
     VERBATIM
 )
 
-# Le QML vit côté Rust (cxx-qt-build compile qml/Main.qml dans la bibliothèque
-# liée plus bas) : CMake ne le voit pas dans ses sources, donc le scan
-# d'imports au déploiement (qmlimportscanner, via androiddeployqt) ne trouve
-# aucun QML de la cible et ne déploie pas les plugins d'import
-# QtQuick.Layouts / QtQuick.Dialogs / QtQuick.Controls.Basic utilisés par
-# Main.qml. Au lancement, QQmlApplicationEngine échoue alors (« module … is
-# not installed ») et l'application sort proprement en code 1. Remède
-# documenté par Qt (androiddeployqt) : donner au scanner les imports
-# référencés à l'exécution. On attache donc le vrai Main.qml à la cible — il
-# n'est pas recompilé ici (HEADER_FILE_ONLY, seule la bibliothèque Rust le
-# compile) — pour que le scan le voie et déploie ses plugins.
-qt_add_executable(qfluidsynth_mobile "${CMAKE_SOURCE_DIR}/../android_main.cpp")
-# Le QML est chargé à l'exécution depuis un qrc compilé côté Rust ; CMake ne
-# voit donc aucun QML dans les sources de la cible et le scan d'imports
-# d'androiddeployqt ne déploie pas les plugins d'import QtQuick.Layouts,
-# QtQuick.Dialogs et QtQuick.Controls.Basic. On force leur déploiement en
-# déclarant le module QML sur l'exécutable (sans ajouter de source QML ici,
-# pour ne pas créer de seconde ressource qrc en conflit avec celle du .so).
-qt_add_qml_module(qfluidsynth_mobile
-    URI com.qfluidsynthmobile
-    VERSION 1.0
-    NO_PLUGIN
-)
-# Complément : dépendances de déploiement explicites (chemins relatifs à la
-# racine d'installation Qt Android), pour garantir la présence des plugins
-# d'import même si le scan reste muet.
-set_target_properties(qfluidsynth_mobile PROPERTIES
-    QT_ANDROID_EXTRA_PLUGINS "${QT_ANDROID_QML_IMPORT_PATH}"
+# Le vrai QML (qml/Main.qml) est compilé côté Rust dans le .so ; CMake ne le
+# voit donc pas dans les sources de la cible, et le scan d'imports
+# d'androiddeployqt (qmlimportscanner) porte sur le SOURCE_DIR de la cible
+# (android/). Sans QML visible dans ce répertoire, les plugins d'import
+# QtQuick.Layouts / QtQuick.Dialogs / QtQuick.Controls.Basic ne sont pas
+# déployés dans l'APK, et QQmlApplicationEngine échoue au lancement (« module
+# … is not installed »). Remède documenté Qt : un fichier QML factice dans le
+# projet qui importe les modules utilisés à l'exécution. Il vit dans android/
+# pour être sous la racine scannée, sans entrer dans le qrc compilé côté Rust.
+qt_add_executable(qfluidsynth_mobile
+    "${CMAKE_SOURCE_DIR}/../android_main.cpp"
+    "${CMAKE_SOURCE_DIR}/qml_imports.qml"
 )
 add_custom_target(qfluidsynth_rust DEPENDS "${RUST_LIB}")
 add_dependencies(qfluidsynth_mobile qfluidsynth_rust)
