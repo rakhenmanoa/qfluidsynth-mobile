@@ -186,4 +186,15 @@ ignorés. La prochaine sauvegarde écrit le nouveau fichier.
   source : il concerne le pilote audio de FluidSynth, que l'application
   n'utilise pas (la sortie passe par CPAL). Les autres avertissements et
   erreurs de FluidSynth restent affichés.
-- Application Qt pour Linux (bureau et mobile Linux) uniquement.
+- L'AppImage bureau embarque le plugin de plateforme xcb : sous Wayland (KDE, GNOME), elle passe par XWayland et affiche un avertissement « Could not find the Qt platform plugin "wayland" » sans empêcher le fonctionnement.
+
+## Android
+
+L'APK (arm64-v8a) est produit par la CI GitHub à partir d'un tag `v*` et publié dans la release avec l'AppImage.
+
+- **Clavier MIDI USB** : détection et sessions via `android.media.midi.MidiManager` (classe USB Audio/MIDI class-compliant).
+- **Audio** : sortie Oboe/AAudio via CPAL ; le SoundFont General MIDI `FluidR3_GS.sf2` (licence MIT, voir `android/assets/soundfonts/`) est embarqué dans l'APK et copié au premier lancement dans le stockage privé.
+- **SoundFonts** : le sélecteur Android (Storage Access Framework) permet d'importer un `.sf2` / `.sf3` ; le fichier choisi est copié dans `files/soundfonts/`. Les permissions de lecture média sont demandées au démarrage.
+- **Notification** : un service au premier plan affiche une notification permanente « Synthétiseur MIDI prêt » (permission notifications demandée sur Android 13+) et maintient le processus actif.
+- **Stockage** : configuration et SoundFonts vivent dans le dossier privé de l'application (`Context.getFilesDir()`).
+- **Limite** : le fonctionnement Android est vérifié sur émulateur (démarrage, contexte, SoundFont, flux Oboe, notification) ; le clavier MIDI USB et l'import de fichier réel restent à valider sur un appareil physique.

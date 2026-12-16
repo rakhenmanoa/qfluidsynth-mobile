@@ -29,6 +29,19 @@ public final class SynthService extends Service {
         }
     }
 
+    public static void stop(Context context) {
+        try {
+            context.stopService(new Intent(context, SynthService.class));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        stopSelf();
+        super.onTaskRemoved(rootIntent);
+    }
+
     private void ensureChannel(NotificationManager manager) {
         if (Build.VERSION.SDK_INT < 26 || manager == null) {
             return;

@@ -107,6 +107,14 @@ pub fn prepare_android() {
     });
 }
 
+/// Arrête le service de notification quand l'interface se ferme.
+pub fn shutdown() {
+    with_env(|env, class| {
+        env.call_static_method(class, "shutdown", "()V", &[]).ok()?;
+        Some(())
+    });
+}
+
 fn with_env<T>(
     f: impl FnOnce(&mut JNIEnv<'_>, &'static GlobalRef) -> Option<T>,
 ) -> Option<T> {

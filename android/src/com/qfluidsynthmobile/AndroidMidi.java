@@ -159,6 +159,14 @@ public final class AndroidMidi {
         }
     }
 
+    /** Arrête la notification permanente à la fermeture de l'interface. */
+    public static void shutdown() {
+        Context context = appContext();
+        if (context != null) {
+            SynthService.stop(context);
+        }
+    }
+
     private static void requestRuntimePermissions(Activity activity) {
         List<String> wanted = new ArrayList<>();
         try {

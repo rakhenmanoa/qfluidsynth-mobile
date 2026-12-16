@@ -85,7 +85,10 @@ pub fn run_gui() -> i32 {
         eprintln!("qfluidsynth-mobile: le chargement de l'interface QML a échoué");
         return 1;
     }
-    app::exec()
+    let code = app::exec();
+    #[cfg(feature = "android-port")]
+    crate::android::shutdown();
+    code
 }
 
 /// Entrée native Android : QtActivity charge la bibliothèque et appelle cette
