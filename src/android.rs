@@ -11,7 +11,7 @@ use crate::audio::{
     AudioCommand, CommandSender, KeyboardInfo, LocalControlTarget,
 };
 use crate::bridge::NoteState;
-use jni::objects::{JByteArray, JString, JValue};
+use jni::objects::{GlobalRef, JByteArray, JString, JValue};
 use jni::sys::{jint, JNI_VERSION_1_6};
 use jni::{JNIEnv, JavaVM};
 use std::ffi::c_void;
@@ -21,6 +21,11 @@ use std::sync::{Arc, OnceLock};
 const CLASS: &str = "com/qfluidsynthmobile/AndroidMidi";
 
 static VM: OnceLock<JavaVM> = OnceLock::new();
+/// Référence globale vers `com.qfluidsynthmobile.AndroidMidi`, capturée dans
+/// `JNI_OnLoad` (thread Java de l'application, classloader applicatif).
+/// Depuis nos threads natifs, `FindClass` par nom utilise le classloader
+/// système et ne trouve pas la classe ; les appels passent donc par elle.
+static CLASS_REF: OnceLock<GlobalRef> = OnceLock::new();
 
 /// Appelé par le chargeur de bibliothèques Android : mémorise la JavaVM et
 /// initialise `ndk-context` (utilisé par le backend Oboe de CPAL) avec le
@@ -37,6 +42,13 @@ pub unsafe extern "system" fn JNI_OnLoad(
         return -1;
     };
     if let Ok(mut env) = vm.get_env() {
+        if let Ok(class) = env.find_class(CLASS) {
+            if let Ok(global) = env.new_global_ref(&class) {
+                let _ = CLASS_REF.set(global);
+            }
+        } else {
+            let _ = env.exception_clear();
+        }
         if let Ok(value) = env.call_static_method(
             CLASS,
             "context",
@@ -65,16 +77,26 @@ pub unsafe extern "system" fn JNI_OnLoad(
     JNI_VERSION_1_6
 }
 
-fn with_env<T>(f: impl FnOnce(&mut JNIEnv<'_>) -> Option<T>) -> Option<T> {
+fn with_env<T>(
+    f: impl FnOnce(&mut JNIEnv<'_>, &'static GlobalRef) -> Option<T>,
+) -> Option<T> {
     let vm = VM.get()?;
+    let class = CLASS_REF.get()?;
     let mut guard = vm.attach_current_thread().ok()?;
-    f(&mut guard)
+    let result = f(&mut guard, class);
+    // Une méthode Java peut lever une exception (classe introuvable, etc.) :
+    // on la décrit puis on la vide, sinon la JVM fait mourir le thread.
+    if guard.exception_check().unwrap_or(false) {
+        let _ = guard.exception_describe();
+        let _ = guard.exception_clear();
+    }
+    result
 }
 
 fn call_string(method: &str, sig: &str, args: &[JValue]) -> Option<String> {
-    with_env(|env| {
+    with_env(|env, class| {
         let value = env
-            .call_static_method(CLASS, method, sig, args)
+            .call_static_method(class, method, sig, args)
             .ok()?;
         let obj = value.l().ok()?;
         if obj.is_null() {
@@ -166,12 +188,12 @@ pub fn send_control_change(port_id: &str, param: u8, value: u8) -> Result<String
     let label = target_label(port_id)?;
     let bytes = [0xB0u8, param & 0x7F, value & 0x7F];
     let device = device_id(port_id).to_string();
-    let sent = with_env(|env| {
+    let sent = with_env(|env, class| {
         let id = env.new_string(&device).ok()?;
         let array = env.byte_array_from_slice(&bytes).ok()?;
         let value = env
             .call_static_method(
-                CLASS,
+                class,
                 "sendToDevice",
                 "(Ljava/lang/String;[B)Z",
                 &[JValue::Object(&id), JValue::Object(&array)],
@@ -259,17 +281,17 @@ impl MidiReader {
 }
 
 fn close_handle(handle: i32) {
-    with_env(|env| {
-        env.call_static_method(CLASS, "close", "(I)V", &[JValue::Int(handle)])
+    with_env(|env, class| {
+        env.call_static_method(class, "close", "(I)V", &[JValue::Int(handle)])
             .ok()?;
         Some(())
     });
 }
 
 fn poll_handle(handle: i32) -> Option<Vec<u8>> {
-    with_env(|env| {
+    with_env(|env, class| {
         let value = env
-            .call_static_method(CLASS, "poll", "(I)[B", &[JValue::Int(handle)])
+            .call_static_method(class, "poll", "(I)[B", &[JValue::Int(handle)])
             .ok()?;
         let obj = value.l().ok()?;
         if obj.is_null() {
@@ -290,11 +312,11 @@ pub(crate) fn spawn_midi_reader(
     held_bank: Arc<AtomicU16>,
 ) -> Option<std::thread::JoinHandle<()>> {
     let device = device_id(&id).to_string();
-    let handle = with_env(|env| {
+    let handle = with_env(|env, class| {
         let id_str = env.new_string(&device).ok()?;
         let value = env
             .call_static_method(
-                CLASS,
+                class,
                 "open",
                 "(Ljava/lang/String;)I",
                 &[JValue::Object(&id_str)],
@@ -392,11 +414,11 @@ pub fn keyboard_info(port_id: &str) -> KeyboardInfo {
     }
 
     let device = device_id(port_id).to_string();
-    let json_text = with_env(|env| {
+    let json_text = with_env(|env, class| {
         let id = env.new_string(&device).ok()?;
         let value = env
             .call_static_method(
-                CLASS,
+                class,
                 "deviceJson",
                 "(Ljava/lang/String;)Ljava/lang/String;",
                 &[JValue::Object(&id)],
@@ -529,12 +551,12 @@ pub fn keyboard_info(port_id: &str) -> KeyboardInfo {
 }
 
 fn sysex_query(device: &str, request: &[u8], timeout_ms: i32) -> Option<Vec<u8>> {
-    with_env(|env| {
+    with_env(|env, class| {
         let id = env.new_string(device).ok()?;
         let array = env.byte_array_from_slice(request).ok()?;
         let value = env
             .call_static_method(
-                CLASS,
+                class,
                 "sysexQuery",
                 "(Ljava/lang/String;[BI)[B",
                 &[
@@ -569,11 +591,11 @@ pub fn files_dir() -> std::path::PathBuf {
 
 /// Convertit une URI `content://` choisie dans le sélecteur en fichier local.
 pub fn import_content_uri(raw: &str) -> Result<String, String> {
-    let called = with_env(|env| {
+    let called = with_env(|env, class| {
         let text = env.new_string(raw).ok()?;
         let value = env
             .call_static_method(
-                CLASS,
+                class,
                 "importContentUri",
                 "(Ljava/lang/String;)Ljava/lang/String;",
                 &[JValue::Object(&text)],
