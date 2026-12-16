@@ -65,6 +65,21 @@ jobs:
           # n'embarque pas les modules QtQuick.Layouts / Dialogs / Controls.Basic.
           export QML_SOURCES_PATHS="$PWD/qml"
           export PATH="$PWD:$PATH"
+          # Wayland : linuxdeploy-plugin-qt n'embarque par défaut que xcb.
+          QT_PLUGINS="$("$QMAKE" -query QT_INSTALL_PLUGINS)"
+          WAYLAND_PLATFORM="$(cd "$QT_PLUGINS/platforms" && ls libqwayland*.so 2>/dev/null | tr '\n' ';' | sed 's/;$//')"
+          test -n "$WAYLAND_PLATFORM" || { echo "Plugin Wayland introuvable sous $QT_PLUGINS/platforms" >&2; exit 1; }
+          export EXTRA_PLATFORM_PLUGINS="$WAYLAND_PLATFORM"
+          export EXTRA_QT_MODULES="waylandclient"
+          # Les plugins d'intégration Wayland (shell, décoration, graphiques)
+          # ne sont pas toujours déployés par linuxdeploy-plugin-qt : copie
+          # explicite avant linuxdeploy pour que leurs dépendances soient scannées.
+          for dir in wayland-decoration-client wayland-graphics-integration-client wayland-shell-integration; do
+            if [ -d "$QT_PLUGINS/$dir" ]; then
+              mkdir -p "AppDir/usr/plugins/$dir"
+              find "$QT_PLUGINS/$dir" -maxdepth 1 -name '*.so' -exec cp -a {} "AppDir/usr/plugins/$dir/" \;
+            fi
+          done
           ./linuxdeploy \
             --appdir AppDir \
             --executable target/release/qfluidsynth-mobile \
@@ -72,6 +87,20 @@ jobs:
             --icon-file assets/qfluidsynth-mobile.svg \
             --plugin qt \
             --output appimage
+          test -n "$(find AppDir/usr/plugins/platforms -maxdepth 1 -name 'libqwayland*.so' -print -quit)" || { echo "Plugin de plateforme Wayland absent de l'AppDir" >&2; exit 1; }
+          for dir in wayland-shell-integration wayland-graphics-integration-client wayland-decoration-client; do
+            test -n "$(find "AppDir/usr/plugins/$dir" -maxdepth 1 -name '*.so' -print -quit 2>/dev/null)" || { echo "Plugins Wayland absents de l'AppDir : $dir" >&2; exit 1; }
+          done
+          # Sans serveur Wayland, le plugin doit se charger puis échouer sur la
+          # connexion au display (et non « Could not find the Qt platform plugin »).
+          set +e
+          WAYLAND_OUT=$(QT_QPA_PLATFORM=wayland WAYLAND_DISPLAY=wayland-absent timeout 10 ./AppDir/AppRun 2>&1)
+          set -e
+          printf '%s\n' "$WAYLAND_OUT" | head -n 20
+          if printf '%s\n' "$WAYLAND_OUT" | grep -q "Could not find the Qt platform plugin"; then
+            echo "Le plugin Wayland ne se charge pas dans l'AppDir" >&2
+            exit 1
+          fi
           mkdir -p dist
           VERSION="${GITHUB_REF_NAME:-0.0.0}"
           # Retire le préfixe v éventuel du nom de fichier.
@@ -215,6 +244,10 @@ jobs:
           grep -q "^targetSdkVersion:'35'" <<<"$BADGING"
           grep -q "native-code: 'arm64-v8a'" <<<"$BADGING"
           grep -q "launchable-activity: name='org.qtproject.qt.android.bindings.QtActivity'" <<<"$BADGING"
+          if ! grep -Eq "^application: .*icon='res/" <<<"$BADGING"; then
+            echo "Icône d'application absente du manifeste compilé" >&2
+            exit 1
+          fi
           if grep -q "^application-debuggable" <<<"$BADGING"; then
             echo "APK marqué debuggable" >&2
             exit 1

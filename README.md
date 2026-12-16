@@ -186,7 +186,7 @@ ignorés. La prochaine sauvegarde écrit le nouveau fichier.
   source : il concerne le pilote audio de FluidSynth, que l'application
   n'utilise pas (la sortie passe par CPAL). Les autres avertissements et
   erreurs de FluidSynth restent affichés.
-- L'AppImage bureau embarque le plugin de plateforme xcb : sous Wayland (KDE, GNOME), elle passe par XWayland et affiche un avertissement « Could not find the Qt platform plugin "wayland" » sans empêcher le fonctionnement.
+- L'AppImage bureau embarque les plugins de plateforme xcb et Wayland (avec ses plugins shell/décoration/intégration graphique) : elle fonctionne nativement sous Wayland comme sous X11/XWayland.
 
 ## Android
 
@@ -197,4 +197,5 @@ L'APK (arm64-v8a) est produit par la CI GitHub à partir d'un tag `v*` et publi�
 - **SoundFonts** : le sélecteur Android (Storage Access Framework) permet d'importer un `.sf2` / `.sf3` ; le fichier choisi est copié dans `files/soundfonts/`. Les permissions de lecture média sont demandées au démarrage.
 - **Notification** : un service au premier plan affiche une notification permanente « Synthétiseur MIDI prêt » (permission notifications demandée sur Android 13+) et maintient le processus actif.
 - **Stockage** : configuration et SoundFonts vivent dans le dossier privé de l'application (`Context.getFilesDir()`).
+- **Icône** : icône de lanceur adaptative (fond sombre, motif du synthétiseur) déclinée en `mipmap` mdpi à xxxhdpi.
 - **Limite** : le fonctionnement Android est vérifié sur émulateur (démarrage, contexte, SoundFont, flux Oboe, notification) ; le clavier MIDI USB et l'import de fichier réel restent à valider sur un appareil physique.
