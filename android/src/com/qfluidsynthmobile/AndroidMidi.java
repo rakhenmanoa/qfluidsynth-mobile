@@ -1,7 +1,10 @@
 package com.qfluidsynthmobile;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.hardware.usb.UsbDevice;
 import android.media.midi.MidiDevice;
 import android.media.midi.MidiDeviceInfo;
@@ -15,6 +18,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.provider.OpenableColumns;
+import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -54,7 +59,11 @@ import java.util.concurrent.TimeUnit;
  * classe avec le seul SDK Android.
  */
 public final class AndroidMidi {
+    private static final String TAG = "qfluidsynth-mobile";
+    private static final int PERMISSION_REQUEST = 1001;
+    private static final String BUNDLED_SOUNDFONT = "FluidR3_GS.sf2";
     private static Context appContext;
+    private static Activity appActivity;
     private static MidiManager midiManager;
     private static HandlerThread callbackThread;
     private static Handler callbackHandler;
@@ -71,8 +80,31 @@ public final class AndroidMidi {
         final BlockingQueue<byte[]> queue = new LinkedBlockingQueue<>();
     }
 
+    /**
+     * Fournit le contexte Android depuis le C++ (QNativeInterface::
+     * QAndroidApplication::context()). Depuis Qt 6.8, QtNative.activity()
+     * n'est plus public : la réflexion échoue et sans ce contexte ni les
+     * fichiers, ni MidiManager (USB), ni Oboe (audio) ne peuvent fonctionner.
+     */
+    public static synchronized void setContext(Context context) {
+        if (context == null) {
+            return;
+        }
+        if (context instanceof Activity) {
+            appActivity = (Activity) context;
+        }
+        Context application = context.getApplicationContext();
+        appContext = application != null ? application : context;
+        Log.i(TAG, "Contexte Android initialisé : " + context.getClass().getName());
+    }
+
     private static synchronized Context appContext() {
         if (appContext != null) {
+            return appContext;
+        }
+        if (appActivity != null) {
+            Context application = appActivity.getApplicationContext();
+            appContext = application != null ? application : appActivity;
             return appContext;
         }
         try {
@@ -87,7 +119,7 @@ public final class AndroidMidi {
                 return appContext;
             }
         } catch (Throwable ignored) {
-            // Pas lancé par Qt (test instrumenté) : repli ci-dessous.
+            // Qt 6.8 : QtNative.activity() est privé ; le contexte vient de setContext().
         }
         try {
             Class<?> activityThread = Class.forName("android.app.ActivityThread");
@@ -102,9 +134,54 @@ public final class AndroidMidi {
         return appContext;
     }
 
-    /** Contexte exposé à Rust (JNI_OnLoad) pour initialiser ndk-context/Oboe. */
+    /** Contexte exposé à Rust pour initialiser ndk-context/Oboe. */
     public static Context context() {
         return appContext();
+    }
+
+    /** Préparation au démarrage : permissions runtime et notification d'activité. */
+    public static void startup() {
+        Context context = appContext();
+        if (context == null) {
+            Log.w(TAG, "Contexte Android indisponible au démarrage");
+            return;
+        }
+        final Activity activity = appActivity;
+        if (activity != null) {
+            activity.runOnUiThread(() -> requestRuntimePermissions(activity));
+        } else {
+            Log.w(TAG, "Aucune activité pour demander les permissions runtime");
+        }
+        try {
+            SynthService.start(context);
+        } catch (Throwable error) {
+            Log.w(TAG, "Service de notification non démarré", error);
+        }
+    }
+
+    private static void requestRuntimePermissions(Activity activity) {
+        List<String> wanted = new ArrayList<>();
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    wanted.add(Manifest.permission.POST_NOTIFICATIONS);
+                }
+                if (activity.checkSelfPermission("android.permission.READ_MEDIA_AUDIO")
+                        != PackageManager.PERMISSION_GRANTED) {
+                    wanted.add("android.permission.READ_MEDIA_AUDIO");
+                }
+            } else if (activity.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    != PackageManager.PERMISSION_GRANTED) {
+                wanted.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+            }
+            if (!wanted.isEmpty()) {
+                Log.i(TAG, "Demande des permissions : " + wanted);
+                activity.requestPermissions(wanted.toArray(new String[0]), PERMISSION_REQUEST);
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Demande de permissions impossible", error);
+        }
     }
 
     private static synchronized MidiManager manager() {
@@ -542,12 +619,36 @@ public final class AndroidMidi {
                 "}";
     }
 
+    /** Copie le SoundFont GM embarqué dans l'APK au premier lancement. */
+    private static void ensureBundledSoundfont(Context context) {
+        File dir = new File(context.getFilesDir(), "soundfonts");
+        File target = new File(dir, BUNDLED_SOUNDFONT);
+        if (target.isFile() && target.length() > 0) {
+            return;
+        }
+        if (!dir.exists() && !dir.mkdirs()) {
+            return;
+        }
+        try (InputStream in = context.getAssets().open("soundfonts/" + BUNDLED_SOUNDFONT);
+             OutputStream out = new FileOutputStream(target)) {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                out.write(buffer, 0, read);
+            }
+            Log.i(TAG, "SoundFont par défaut copié : " + target.getAbsolutePath());
+        } catch (Throwable error) {
+            Log.w(TAG, "SoundFont par défaut indisponible", error);
+        }
+    }
+
     /** Dossier privé de l'application (config.json et soundfonts/). */
     public static String filesDir() {
         Context context = appContext();
         if (context == null) {
             return System.getProperty("java.io.tmpdir", ".");
         }
+        ensureBundledSoundfont(context);
         File dir = context.getFilesDir();
         if (dir == null) {
             return System.getProperty("java.io.tmpdir", ".");
@@ -589,7 +690,21 @@ public final class AndroidMidi {
         }
         String name = "soundfont.sf2";
         try {
-            String last = Uri.parse(trimmed).getLastPathSegment();
+            String last = null;
+            Uri uri = Uri.parse(trimmed);
+            try (Cursor cursor = context.getContentResolver().query(
+                    uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) {
+                    last = cursor.getString(0);
+                }
+            } catch (Throwable ignored) {
+            }
+            if (last == null || last.isEmpty()) {
+                last = uri.getLastPathSegment();
+                if (last != null) {
+                    last = Uri.decode(last);
+                }
+            }
             if (last != null && !last.isEmpty()) {
                 last = last.replaceAll("[^A-Za-z0-9._-]", "_");
                 if (last.toLowerCase().endsWith(".sf2") || last.toLowerCase().endsWith(".sf3")) {
@@ -604,6 +719,7 @@ public final class AndroidMidi {
         try (InputStream in = context.getContentResolver().openInputStream(Uri.parse(trimmed));
              OutputStream out = new FileOutputStream(target)) {
             if (in == null) {
+                Log.w(TAG, "Flux illisible pour " + trimmed);
                 return null;
             }
             byte[] buffer = new byte[64 * 1024];
@@ -611,8 +727,10 @@ public final class AndroidMidi {
             while ((read = in.read(buffer)) > 0) {
                 out.write(buffer, 0, read);
             }
+            Log.i(TAG, "SoundFont importé : " + target.getAbsolutePath());
             return target.getAbsolutePath();
         } catch (Throwable error) {
+            Log.w(TAG, "Import du SoundFont impossible", error);
             return null;
         }
     }

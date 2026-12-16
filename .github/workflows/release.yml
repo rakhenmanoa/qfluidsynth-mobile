@@ -219,6 +219,17 @@ jobs:
             echo "APK marqué debuggable" >&2
             exit 1
           fi
+          for permission in \
+            android.permission.READ_EXTERNAL_STORAGE \
+            android.permission.READ_MEDIA_AUDIO \
+            android.permission.POST_NOTIFICATIONS \
+            android.permission.FOREGROUND_SERVICE \
+            android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK; do
+            if ! grep -q "uses-permission: name='$permission'" <<<"$BADGING"; then
+              echo "Permission manquante dans le manifeste : $permission" >&2
+              exit 1
+            fi
+          done
 
           echo "== Contenu =="
           unzip -Z1 "$APK" > apk-contents.txt
@@ -226,6 +237,7 @@ jobs:
             AndroidManifest.xml \
             classes.dex \
             resources.arsc \
+            assets/soundfonts/FluidR3_GS.sf2 \
             lib/arm64-v8a/libqfluidsynth_mobile_arm64-v8a.so \
             lib/arm64-v8a/libQt6Core_arm64-v8a.so \
             lib/arm64-v8a/libQt6Gui_arm64-v8a.so \
@@ -240,6 +252,10 @@ jobs:
           done
           if ! unzip -p "$APK" 'classes*.dex' | grep -aq 'Lcom/qfluidsynthmobile/AndroidMidi;'; then
             echo "Classe Java AndroidMidi absente du DEX" >&2
+            exit 1
+          fi
+          if ! unzip -p "$APK" 'classes*.dex' | grep -aq 'Lcom/qfluidsynthmobile/SynthService;'; then
+            echo "Classe Java SynthService absente du DEX" >&2
             exit 1
           fi
           mkdir -p apk-check
@@ -368,7 +384,7 @@ jobs:
             # L'action exécute ce script ligne par ligne via /bin/sh :
             # pas de blocs if/for multi-lignes ni de pipefail, une seule ligne.
             set -eu
-            APK=$(find build-android-x86_64 -path '*/outputs/apk/release/*.apk' | sort | head -n 1); test -n "$APK" || { find build-android-x86_64 -name '*.apk' >&2; echo "APK x86_64 introuvable" >&2; exit 1; }; echo "APK : $APK"; BT="$ANDROID_SDK_ROOT/build-tools/35.0.0"; keytool -genkeypair -keystore emu-debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"; "$BT/zipalign" -f 4 "$APK" aligned.apk; "$BT/apksigner" sign --ks emu-debug.keystore --ks-pass pass:android --key-pass pass:android --out emu-test.apk aligned.apk; adb install -r emu-test.apk; adb logcat -c; START=$(adb shell am start -W -n com.qfluidsynthmobile/org.qtproject.qt.android.bindings.QtActivity); echo "$START"; echo "$START" | tr -d '\r' | grep -q 'Status: ok'; sleep 10; PID=$(adb shell pidof com.qfluidsynthmobile | tr -d '\r'); test -n "$PID" || { echo "Processus absent" >&2; adb logcat -d > emulator-logcat.txt; tail -n 200 emulator-logcat.txt >&2; exit 1; }; echo "Application active (PID $PID)"; RESUMED=$(adb shell dumpsys activity activities | tr -d '\r' | grep -E 'ResumedActivity' || true); echo "$RESUMED"; echo "$RESUMED" | grep -q 'com.qfluidsynthmobile'; adb logcat -d > emulator-logcat.txt; grep -Eq 'FATAL EXCEPTION|Fatal signal.*(qfluidsynth|com\.qfluidsynthmobile)|Process com\.qfluidsynthmobile.*has died' emulator-logcat.txt && { echo "Crash détecté dans logcat" >&2; tail -n 200 emulator-logcat.txt >&2; exit 1; } || true; echo "Démarrage sur émulateur OK"
+            APK=$(find build-android-x86_64 -path '*/outputs/apk/release/*.apk' | sort | head -n 1); test -n "$APK" || { find build-android-x86_64 -name '*.apk' >&2; echo "APK x86_64 introuvable" >&2; exit 1; }; echo "APK : $APK"; BT="$ANDROID_SDK_ROOT/build-tools/35.0.0"; keytool -genkeypair -keystore emu-debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"; "$BT/zipalign" -f 4 "$APK" aligned.apk; "$BT/apksigner" sign --ks emu-debug.keystore --ks-pass pass:android --key-pass pass:android --out emu-test.apk aligned.apk; adb install -r emu-test.apk; adb shell pm grant com.qfluidsynthmobile android.permission.POST_NOTIFICATIONS || true; adb shell pm grant com.qfluidsynthmobile android.permission.READ_MEDIA_AUDIO || true; adb logcat -c; START=$(adb shell am start -W -n com.qfluidsynthmobile/org.qtproject.qt.android.bindings.QtActivity); echo "$START"; echo "$START" | tr -d '\r' | grep -q 'Status: ok'; sleep 10; PID=$(adb shell pidof com.qfluidsynthmobile | tr -d '\r'); test -n "$PID" || { echo "Processus absent" >&2; adb logcat -d > emulator-logcat.txt; tail -n 200 emulator-logcat.txt >&2; exit 1; }; echo "Application active (PID $PID)"; RESUMED=$(adb shell dumpsys activity activities | tr -d '\r' | grep -E 'ResumedActivity' || true); echo "$RESUMED"; echo "$RESUMED" | grep -q 'com.qfluidsynthmobile'; adb logcat -d > emulator-logcat.txt; grep -Eq 'FATAL EXCEPTION|Fatal signal.*(qfluidsynth|com\.qfluidsynthmobile)|Process com\.qfluidsynthmobile.*has died|android context was not initialized' emulator-logcat.txt && { echo "Crash détecté dans logcat" >&2; tail -n 200 emulator-logcat.txt >&2; exit 1; } || true; grep -q 'Contexte Android initialisé' emulator-logcat.txt || { echo "Contexte Android non initialisé" >&2; tail -n 200 emulator-logcat.txt >&2; exit 1; }; grep -q 'SoundFont par défaut copié' emulator-logcat.txt || { echo "SoundFont embarqué non copié" >&2; tail -n 200 emulator-logcat.txt >&2; exit 1; }; grep -q 'Service de notification démarré' emulator-logcat.txt || { echo "Service de notification non démarré" >&2; tail -n 200 emulator-logcat.txt >&2; exit 1; }; echo "Démarrage sur émulateur OK"
 
       - name: Téléverser le logcat de l'émulateur
         if: always()

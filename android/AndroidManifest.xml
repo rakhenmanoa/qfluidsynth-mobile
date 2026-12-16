@@ -9,7 +9,15 @@
 
     <!-- Clavier MIDI branché en USB hôte ou en Bluetooth MIDI. -->
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
-    <uses-feature android:name="android.software.midi" android:required="true" />
+    <uses-feature android:name="android.software.midi" android:required="false" />
+
+    <!-- Accès aux fichiers (SoundFonts), notifications et service au premier plan. -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
 
     <application
         android:name="org.qtproject.qt.android.bindings.QtApplication"
@@ -28,8 +36,18 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
             <meta-data android:name="android.app.lib_name" android:value="qfluidsynth_mobile" />
             <meta-data android:name="android.app.arguments" android:value="" />
+            <meta-data android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/device_filter" />
         </activity>
+
+        <service
+            android:name="com.qfluidsynthmobile.SynthService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
     </application>
 </manifest>

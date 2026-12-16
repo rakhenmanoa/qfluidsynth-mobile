@@ -63,8 +63,12 @@ pub fn run_gui() -> i32 {
     init_cxx_qt();
     audio::filter_alsa_noise();
     audio::silence_fluidsynth_sdl_warning();
-    prepare_pipewire_latency(&storage::load().settings);
     app::create("qfluidsynth-mobile");
+    // Le contexte Android doit être posé avant storage::load() (dossier privé
+    // et SoundFont embarqué) et avant l'ouverture du moteur audio (Oboe).
+    #[cfg(feature = "android-port")]
+    crate::android::prepare_android();
+    prepare_pipewire_latency(&storage::load().settings);
 
     let mut engine = cxx_qt_lib::QQmlApplicationEngine::new();
     if engine.is_null() {

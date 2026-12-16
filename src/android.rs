@@ -27,9 +27,16 @@ static VM: OnceLock<JavaVM> = OnceLock::new();
 /// système et ne trouve pas la classe ; les appels passent donc par elle.
 static CLASS_REF: OnceLock<GlobalRef> = OnceLock::new();
 
+extern "C" {
+    /// Défini dans app.cpp : passe le contexte Qt (QAndroidApplication) à
+    /// AndroidMidi.setContext().
+    fn qfluidsynth_mobile_android_set_context();
+}
+
 /// Appelé par le chargeur de bibliothèques Android : mémorise la JavaVM et
-/// initialise `ndk-context` (utilisé par le backend Oboe de CPAL) avec le
-/// contexte de l'activité Qt.
+/// la référence globale vers AndroidMidi (les appels JNI des threads natifs
+/// passent par elle). Le contexte ndk-context/Oboe est initialisé au
+/// démarrage Qt, une fois le contexte Android disponible.
 /// # Safety
 /// Appelée par la machine virtuelle Java avec une JavaVM valide ; `raw_vm`
 /// doit être le pointeur fourni par le chargeur JNI.
@@ -49,32 +56,55 @@ pub unsafe extern "system" fn JNI_OnLoad(
         } else {
             let _ = env.exception_clear();
         }
-        if let Ok(value) = env.call_static_method(
-            CLASS,
-            "context",
-            "()Landroid/content/Context;",
-            &[],
-        ) {
-            if let Ok(obj) = value.l() {
-                if !obj.is_null() {
-                    if let Ok(global) = env.new_global_ref(&obj) {
-                        let context_ptr = global.as_raw() as *mut c_void;
-                        // Le contexte doit vivre aussi longtemps que le
-                        // processus : on transfère la référence globale.
-                        std::mem::forget(global);
-                        unsafe {
-                            ndk_context::initialize_android_context(
-                                vm.get_java_vm_pointer() as *mut c_void,
-                                context_ptr,
-                            );
-                        }
-                    }
-                }
-            }
-        }
     }
     let _ = VM.set(vm);
     JNI_VERSION_1_6
+}
+
+/// Initialise le contexte Android pour JNI et pour ndk-context (requis par
+/// Oboe/CPAL) : à appeler une fois l'activité Qt créée.
+fn initialize_ndk_context() {
+    use std::sync::Once;
+    static INIT: Once = Once::new();
+    let Some(vm) = VM.get() else { return };
+    let Some(class) = CLASS_REF.get() else { return };
+    let Ok(mut env) = vm.attach_current_thread() else { return };
+    let Ok(value) = env.call_static_method(
+        class,
+        "context",
+        "()Landroid/content/Context;",
+        &[],
+    ) else {
+        return;
+    };
+    let Ok(obj) = value.l() else { return };
+    if obj.is_null() {
+        return;
+    }
+    let Ok(global) = env.new_global_ref(&obj) else { return };
+    let context_ptr = global.as_raw() as *mut c_void;
+    // Le contexte doit vivre aussi longtemps que le processus : on transfère
+    // la référence globale à ndk-context.
+    std::mem::forget(global);
+    INIT.call_once(|| unsafe {
+        ndk_context::initialize_android_context(
+            vm.get_java_vm_pointer() as *mut c_void,
+            context_ptr,
+        );
+    });
+}
+
+/// Prépare la couche Android au démarrage de l'interface : contexte Qt ->
+/// Java, ndk-context pour Oboe, permissions runtime et notification.
+pub fn prepare_android() {
+    unsafe {
+        qfluidsynth_mobile_android_set_context();
+    }
+    initialize_ndk_context();
+    with_env(|env, class| {
+        env.call_static_method(class, "startup", "()V", &[]).ok()?;
+        Some(())
+    });
 }
 
 fn with_env<T>(

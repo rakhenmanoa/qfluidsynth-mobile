@@ -14,9 +14,9 @@ pub const DEFAULT_SOUNDFONTS: &[&str] = &[
 pub fn default_soundfont() -> String {
     #[cfg(feature = "android-port")]
     {
-        // Sur Android, le SoundFont est copié dans le dossier privé de
-        // l'application (sélecteur de fichiers) : on le cherche là d'abord.
-        let candidate = crate::android::files_dir().join("soundfonts/FluidR3_GM.sf2");
+        // Sur Android, le SoundFont GM est embarqué dans l'APK et copié au
+        // premier lancement dans le dossier privé (filesDir() de android.rs).
+        let candidate = crate::android::files_dir().join("soundfonts/FluidR3_GS.sf2");
         candidate.to_string_lossy().to_string()
     }
     #[cfg(not(feature = "android-port"))]
@@ -206,6 +206,32 @@ pub fn load_from(path: &Path) -> ConfigFile {
     if config.settings.soundfonts.is_empty() {
         config.settings.soundfonts = vec![config.settings.soundfont.clone()];
         config.settings.active_soundfont = 0;
+    }
+    // Android : une ancienne configuration pointait vers FluidR3_GM.sf2,
+    // absent de l'APK. On bascule sur le SoundFont embarqué s'il est présent.
+    #[cfg(feature = "android-port")]
+    {
+        let bundled = default_soundfont();
+        let legacy_missing = config.settings.soundfont.is_empty()
+            || config.settings.soundfont.ends_with("FluidR3_GM.sf2")
+            || config.settings.soundfont.ends_with("FluidR3_GS.sf2");
+        if Path::new(&bundled).is_file()
+            && !Path::new(&config.settings.soundfont).is_file()
+            && legacy_missing
+        {
+            config.settings.soundfonts.retain(|path| Path::new(path).is_file());
+            if !config.settings.soundfonts.iter().any(|path| path == &bundled) {
+                config.settings.soundfonts.insert(0, bundled.clone());
+            }
+            let active = config
+                .settings
+                .soundfonts
+                .iter()
+                .position(|path| path == &bundled)
+                .unwrap_or(0);
+            config.settings.active_soundfont = active;
+            config.settings.soundfont = config.settings.soundfonts[active].clone();
+        }
     }
     // 0.0 est une valeur légitime (silence) : seule une valeur absurde
     // (négative, NaN, infinie) retombe sur le défaut.

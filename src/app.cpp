@@ -9,6 +9,7 @@
 #include <cstdio>
 
 #if defined(Q_OS_ANDROID)
+#include <QJniObject>
 #include <android/log.h>
 #endif
 
@@ -59,6 +60,24 @@ void qtMessageHandler(QtMsgType type, const QMessageLogContext &context,
 } // namespace
 
 extern "C" {
+
+// Fournit le contexte Android à AndroidMidi. Depuis Qt 6.8, QtNative.activity()
+// n'est plus public : la réflexion Java échoue et sans ce contexte les
+// fichiers, MidiManager (USB) et Oboe (audio) sont inutilisables.
+void qfluidsynth_mobile_android_set_context()
+{
+#if defined(Q_OS_ANDROID)
+    QJniObject context = QNativeInterface::QAndroidApplication::context();
+    if (!context.isValid()) {
+        return;
+    }
+    QJniObject::callStaticMethod<void>(
+        "com/qfluidsynthmobile/AndroidMidi",
+        "setContext",
+        "(Landroid/content/Context;)V",
+        context.object());
+#endif
+}
 
 void qfluidsynth_mobile_app_create(const char *applicationName)
 {
